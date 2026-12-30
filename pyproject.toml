@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-workkit-data-check"
+version = "0.1.0"
+description = "데이터 파이프라인을 바꾸기 전후의 표를 비교하고, Flink를 과거로 되돌려도 되는지 진단함"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "duckdb>=2.0.1,<3",
+  "pyiceberg[sql-postgres,sql-sqlite,pyarrow]>=0.12,<0.13",
+]
+
+[project.optional-dependencies]
+kafka = ["confluent-kafka>=2.6,<3"]
+
+[project.scripts]
+data-check = "data_check.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.12", "mypy>=1.17", "confluent-kafka>=2.6,<3"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/data_check"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "RUF"]
+# 한글 문장의 문자 폭 경고와, 인용해 넣는 식별자를 SQL 주입으로 보는 경고를 끔. 식별자는 sources.quote가 감쌈
+ignore = ["RUF001", "RUF002", "RUF003", "S608"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"e2e/*" = ["S"]
+
+[tool.mypy]
+strict = true
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["confluent_kafka.*", "pyarrow.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

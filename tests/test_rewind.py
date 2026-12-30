@@ -1,0 +1,165 @@
+import json
+import struct
+
+import pyarrow as pa
+import pytest
+from pyiceberg.catalog import Catalog
+
+from data_check.cli import main
+from data_check.errors import Undecidable
+from data_check.flink import read_checkpoint_id
+from data_check.kafka import read_offsets
+from data_check.rewind import diagnose
+
+DATA = pa.table({"id": pa.array([1, 2])})
+
+
+@pytest.fixture
+def table(lake: Catalog):
+    return lake.create_table("shop.orders", schema=DATA.schema)
+
+
+def flink(table, checkpoint, operator="sink-a"):
+    table.append(
+        DATA,
+        snapshot_properties={
+            "flink.job-id": "job",
+            "flink.operator-id": operator,
+            "flink.max-committed-checkpoint-id": str(checkpoint),
+        },
+    )
+    return table.current_snapshot().snapshot_id
+
+
+def check(table, checkpoint, **options):
+    return diagnose(table.metadata, "lake.shop.orders", checkpoint, **options)
+
+
+def test_nothing_after_the_savepoint_is_safe(table):
+    flink(table, 3)
+    result = check(table, 3, kafka_problems=[])
+    assert (result["verdict"], result["plan"], result["warnings"]) == ("safe", [], [])
+
+
+def test_commits_after_the_savepoint_need_a_rollback_first(table):
+    flink(table, 3)
+    target = flink(table, 5)
+    flink(table, 6)
+    head = flink(table, 7)
+    result = check(table, 5)
+    assert result["verdict"] == "rollback_first"
+    assert result["rollback_snapshot_id"] == target
+    assert (result["commits_after_savepoint"], result["records_added_after_savepoint"]) == (2, 4)
+    plan = "\n".join(result["plan"])
+    assert f"CALL lake.system.rollback_to_snapshot('shop.orders', {target})" in plan
+    assert str(head) in plan
+
+
+def test_missing_checkpoint_number_is_reported(table):
+    flink(table, 3)
+    flink(table, 9)
+    assert "5로 커밋한 스냅샷이 없고" in check(table, 5)["warnings"][0]
+
+
+def test_other_writer_blocks_the_rollback(table):
+    flink(table, 3)
+    flink(table, 4)
+    table.append(DATA)
+    result = check(table, 3)
+    assert (result["verdict"], len(result["other_commits"])) == ("unsafe", 1)
+    # savepoint보다 앞서 쓴 것은 되돌려도 남으므로 막지 않음
+    flink(table, 5)
+    assert check(table, 4)["verdict"] == "rollback_first"
+
+
+def test_two_flink_writers_need_a_choice(table):
+    flink(table, 3, "sink-a")
+    flink(table, 8, "sink-b")
+    flink(table, 4, "sink-a")
+    with pytest.raises(Undecidable, match="여럿"):
+        check(table, 3)
+    assert check(table, 3, operator_id="sink-a")["verdict"] == "rollback_first"
+    assert check(table, 7, operator_id="sink-b")["verdict"] == "unsafe"
+    with pytest.raises(Undecidable):
+        check(table, 3, operator_id="sink-c")
+
+
+def test_expired_and_absent_targets_block(table):
+    flink(table, 5)
+    assert "남아 있지 않음" in check(table, 3)["blockers"][0]
+    first = table.current_snapshot().snapshot_id
+    flink(table, 6)
+    table.maintenance.expire_snapshots().by_id(first).commit()
+    result = check(table, 5)
+    assert result["verdict"] == "unsafe"
+    assert "남아 있지 않음" in result["blockers"][0]
+
+
+def test_restarted_numbering_is_undecidable(table):
+    flink(table, 9)
+    flink(table, 2)
+    with pytest.raises(Undecidable, match="줄어듦"):
+        check(table, 5)
+
+
+def test_tables_without_flink_history_are_undecidable(table):
+    with pytest.raises(Undecidable):
+        check(table, 1)
+    table.append(DATA)
+    with pytest.raises(Undecidable):
+        check(table, 1)
+
+
+def test_kafka_loss_blocks_even_without_commits(table):
+    flink(table, 3)
+    assert check(table, 3, kafka_problems=["orders-0: 지워짐"])["verdict"] == "unsafe"
+
+
+def metadata(version=4, checkpoint=42, magic=0x4960672D):
+    return struct.pack(">Iiq", magic, version, checkpoint) + b"rest"
+
+
+def test_savepoint_header(tmp_path):
+    (tmp_path / "_metadata").write_bytes(metadata())
+    assert read_checkpoint_id(str(tmp_path)) == 42
+    assert read_checkpoint_id(f"file://{tmp_path}/_metadata") == 42
+
+
+@pytest.mark.parametrize(
+    "content", [b"", metadata()[:15], metadata(magic=1), metadata(99), metadata(checkpoint=-1)]
+)
+def test_unreadable_savepoints_are_undecidable(tmp_path, content):
+    (tmp_path / "_metadata").write_bytes(content)
+    with pytest.raises(Undecidable):
+        read_checkpoint_id(str(tmp_path))
+    with pytest.raises(Undecidable):
+        read_checkpoint_id("s3://bucket/savepoint")
+    with pytest.raises(Undecidable):
+        read_checkpoint_id(str(tmp_path / "none"))
+
+
+@pytest.mark.parametrize(
+    "content", ["", "[]", "{}", '{"t": {}}', '{"t": {"0": -1}}', '{"t": {"0": true}}', '{"t": {"x": 1}}']
+)
+def test_wrong_offset_files_are_undecidable(tmp_path, content):
+    (tmp_path / "o.json").write_text(content)
+    with pytest.raises(Undecidable):
+        read_offsets(str(tmp_path / "o.json"))
+
+
+def test_command_line_writes_both_reports(table, tmp_path, capsys):
+    flink(table, 3)
+    flink(table, 4)
+    (tmp_path / "_metadata").write_bytes(metadata(checkpoint=3))
+    files = ["--json", str(tmp_path / "r.json"), "--markdown", str(tmp_path / "r.md")]
+    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka"]
+    assert main([*base, "--savepoint", str(tmp_path), *files]) == 1
+    result = json.loads((tmp_path / "r.json").read_text())
+    assert result["verdict"] == "rollback_first"
+    assert any("Kafka" in item for item in result["unchecked"])
+    assert "표부터 되돌려야 함" in (tmp_path / "r.md").read_text()
+    assert main([*base, "--checkpoint-id", "4"]) == 0
+    assert main(["rewind", "--table", "none.a.b", "--skip-kafka", "--checkpoint-id", "4"]) == 2
+    with pytest.raises(SystemExit) as stopped:
+        main(["rewind", "--table", "lake.shop.orders", "--checkpoint-id", "4"])
+    assert stopped.value.code == 2
