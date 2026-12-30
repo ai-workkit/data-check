@@ -235,6 +235,9 @@ def main():
     # 변수에 담지 않으면 결과가 오기 전에 연결이 정리됨
     admin = AdminClient({"bootstrap.servers": KAFKA})
     admin.create_topics([NewTopic("orders", 1, 1)])["orders"].result(30)
+    # 다른 토픽과 표만 쓰므로 되감기 시나리오와 함께 돌림
+    side = ThreadPoolExecutor(1)
+    redelivered = side.submit(redelivery, admin)
     (WORK / "offsets.json").write_text(json.dumps({"orders": {"0": 100}}))
     produce(1, 100)
     jobs = dict(zip(tables, pool.map(start, tables), strict=True))
@@ -314,6 +317,8 @@ def main():
     )  # fmt: skip
     expect((code, result["verdict"]) == (1, "unsafe") and "100부터 149까지" in result["blockers"][0], result)
     replay()
+    # stall은 slot을 거의 다 쓰고 클러스터를 다시 띄우므로 먼저 끝나야 함
+    redelivered.result()
     stall(admin)
 
 
@@ -555,6 +560,119 @@ def replay():
     code, result = check(*left, "iceberg:lake.shop.total_broken")
     expect(code == 1 and list(result["changed_columns"]) == ["amount"], result)
     print("같은 구간 비교: 같은 계산은 통과, 바뀐 계산은 amount에서 실패")
+
+
+RIDES = 40
+# 같은 창, 같은 합을 두 번 배달에도 지키는 쪽과 지키지 못하는 쪽
+AGGREGATE = (
+    "INSERT INTO lake.shop.{table} SELECT zone, window_start, COUNT(*), CAST(SUM(fare) AS DECIMAL(38, 2)) "
+    "FROM TABLE(TUMBLE(TABLE {source}, DESCRIPTOR(event_time), INTERVAL '1' HOUR)) "
+    "GROUP BY zone, window_start, window_end;\n"
+)
+
+
+def rides_setup(table, copies):
+    """`rides`라는 뷰로 같은 구간을 한 번이나 두 번 흘림. 처리 코드는 뷰만 읽음."""
+    twice = " UNION ALL SELECT * FROM rides_raw" if copies == 2 else ""
+    return (
+        "CREATE TEMPORARY TABLE rides_raw (ride_id BIGINT, zone STRING, fare DECIMAL(10, 2), "
+        "event_time TIMESTAMP(3), proc AS PROCTIME(), "
+        "WATERMARK FOR event_time AS event_time - INTERVAL '5' SECOND) WITH ("
+        "'connector'='kafka', 'topic'='rides', 'properties.bootstrap.servers'='kafka:9092', "
+        f"'properties.group.id'='{table}', 'format'='json', "
+        "'scan.startup.mode'='specific-offsets', "
+        "'scan.startup.specific-offsets'='partition:0,offset:0', "
+        "'scan.bounded.mode'='specific-offsets', "
+        f"'scan.bounded.specific-offsets'='partition:0,offset:{RIDES}');\n"
+        f"CREATE TEMPORARY VIEW rides AS SELECT * FROM rides_raw{twice};\n"
+    )
+
+
+def rides_job(kind, run):
+    table = f"{kind}_{run}"
+    text = rides_setup(table, 2 if run == "twice" else 1)
+    if kind == "control":
+        text += (
+            f"CREATE TABLE lake.shop.{table} (ride_id BIGINT, zone STRING, fare DECIMAL(10, 2));\n"
+            f"INSERT INTO lake.shop.{table} SELECT ride_id, zone, fare FROM rides;\n"
+        )
+    else:
+        text += (
+            f"CREATE TABLE lake.shop.{table} (zone STRING, window_start TIMESTAMP(3), rides BIGINT, "
+            "fare DECIMAL(38, 2), PRIMARY KEY (zone, window_start) NOT ENFORCED) "
+            "WITH ('format-version'='2', 'write.upsert.enabled'='true');\n"
+        )
+        source = "rides"
+        if kind == "dedup":
+            source = "first_rides"
+            text += (
+                "CREATE TEMPORARY VIEW first_rides AS SELECT ride_id, zone, fare, event_time FROM ("
+                "SELECT *, ROW_NUMBER() OVER (PARTITION BY ride_id ORDER BY proc ASC) AS rn FROM rides) "
+                "WHERE rn = 1;\n"
+            )
+        text += AGGREGATE.format(table=table, source=source)
+    job = sql(table, text)
+    wait(table, lambda: flink(f"/jobs/{job}")["state"] == "FINISHED", 180)
+
+
+def totals(table):
+    """창 수, 집계에 든 운행 수."""
+    connection = duckdb.connect()
+    try:
+        source = open_source(connection, f"iceberg:lake.shop.{table}", "t")
+        return connection.execute(f"SELECT COUNT(*), SUM(rides) FROM {source.relation}").fetchone()
+    finally:
+        connection.close()
+
+
+def redelivery(admin):
+    """같은 구간을 한 번과 두 번 흘려 결과가 같은지 `compare`로 확인함."""
+    admin.create_topics([NewTopic("rides", 1, 1)])["rides"].result(30)
+    producer = Producer({"bootstrap.servers": KAFKA})
+    for i in range(RIDES):
+        value = {
+            "ride_id": i,
+            "zone": ("north", "center", "south")[i % 3],
+            "fare": (i * 137 % 1000 + 100) / 100,
+            # 시각 순서로 넣고 1시간 창 3개에 걸침
+            "event_time": f"2026-01-01 {i * 3 // RIDES:02d}:{i:02d}:00",
+        }
+        producer.produce("rides", json.dumps(value).encode(), partition=0)
+    if producer.flush(30):
+        raise SystemExit("Kafka에 다 쓰지 못함")
+    plans = [("control", "once"), ("control", "twice")]
+    plans += [(kind, run) for kind in ("naive", "dedup") for run in ("once", "again", "twice")]
+    # 서로 기다리지 않는 작업이라 함께 돌림. 다른 시나리오의 작업과 slot을 나눠 씀
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(lambda plan: rides_job(*plan), plans))
+
+    def compare(left, right, *keys):
+        options = [option for key in keys for option in ("--key", key)]
+        return check(
+            "compare",
+            "--left",
+            f"iceberg:lake.shop.{left}",
+            "--right",
+            f"iceberg:lake.shop.{right}",
+            *options,
+        )
+
+    code, result = compare("control_once", "control_twice", "ride_id")
+    found = result["differences"]
+    expect((code, found["duplicated"], found["missing"], found["extra"]) == (1, RIDES, 0, 0), result)
+    window = ("zone", "window_start")
+    for kind, differs in (("naive", 1), ("dedup", 0)):
+        code, result = compare(f"{kind}_once", f"{kind}_again", *window)
+        expect((code, result["left"]["rows"]) == (0, 9), result)
+        code, result = compare(f"{kind}_once", f"{kind}_twice", *window)
+        expect(code == differs, result)
+    code, result = compare("naive_once", "dedup_once", *window)
+    expect(code == 0, result)
+    # 마지막 창까지 나왔고, 중복 제거가 없는 쪽만 두 배가 됨
+    expect(totals("naive_once") == (9, RIDES), totals("naive_once"))
+    expect(totals("naive_twice") == (9, 2 * RIDES), totals("naive_twice"))
+    expect(totals("dedup_twice") == (9, RIDES), totals("dedup_twice"))
+    print("두 번 배달: 중복 제거가 없는 집계만 달라짐")
 
 
 if __name__ == "__main__":

@@ -156,6 +156,40 @@ Flink 코드 변경을 확인하는 순서
 
 [`e2e/run.py`](e2e/run.py)의 `replay`가 이 순서를 그대로 돌림
 
+같은 이벤트가 두 번 와도 결과가 같은지 확인하는 순서
+
+먼저 눈으로 봄. 싱크에 PK가 없거나 `COUNT`, `SUM` 앞에 중복 제거가 없으면 두 번 배달에 결과가 달라짐
+
+1. 소스 표 이름을 `rides_raw`로 바꾸고, 시작과 끝을 고정한 구간(`specific-offsets`)과 시험용 group id를 씀
+2. 처리 코드가 읽던 이름은 뷰로 만듦. 한 번 흘릴 때와 두 번 흘릴 때만 다름
+
+```sql
+-- 한 번
+CREATE TEMPORARY VIEW rides AS SELECT * FROM rides_raw;
+-- 두 번
+CREATE TEMPORARY VIEW rides AS SELECT * FROM rides_raw UNION ALL SELECT * FROM rides_raw;
+```
+
+3. 시험 표 `once`, `again`(한 번씩 따로), `twice`(두 번)에 씀. 실행 전에 모든 `INSERT` 대상이 시험 표인지 확인함
+4. 대조군으로 PK 없는 추가 전용 표에도 한 번과 두 번을 씀
+5. `compare`로 아래 순서대로 판정함
+
+| 비교 | 결과 | 판정 |
+|---|---|---|
+| 아무 비교 | 종료 코드 2 | 판정 불가 |
+| 대조군 한 번과 두 번 | 1이 아님 | 판정 불가. 두 번 배달이 만들어지지 않음 |
+| `once`와 `again` | 다름 | 판정 불가. 실행마다 달라지는 열(적재 시각 등)은 `--ignore`로 뺌 |
+| `once`와 `twice` | 다름 | 실패 |
+| `once`와 `twice` | 같음 | 통과 |
+
+통과가 뜻하지 않는 것
+
+- offset으로 중복을 거르는 작업은 거짓으로 통과함. 두 번째 배달의 offset이 첫 번째와 같음
+- 상태 TTL이 지난 뒤에 오는 중복과, 재시작 때 싱크가 다시 쓰는 중복은 시험하지 못함
+- `upsert-kafka`와 CDC 소스는 대상이 아님
+
+[`e2e/run.py`](e2e/run.py)의 `redelivery`가 중복 제거가 없는 시간 창 집계는 실패하고 `ROW_NUMBER() ... rn = 1`로 거른 집계는 통과하는 것을 돌림
+
 ## 종료 코드
 
 | 코드 | 뜻 |
