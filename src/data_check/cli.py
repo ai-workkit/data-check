@@ -9,9 +9,11 @@ import os
 import re
 import sys
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+import duckdb
 
 from data_check import compare as comparing
 from data_check import rewind as rewinding
@@ -41,6 +43,16 @@ def _tolerance(text: str) -> tuple[str, float]:
     if not separator or not column or not math.isfinite(number) or number < 0:
         raise argparse.ArgumentTypeError("열=오차로 적음(예: amount=0.01)")
     return column, number
+
+
+def _time(text: str) -> datetime:
+    try:
+        value = datetime.fromisoformat(text)
+    except ValueError:
+        value = datetime.min
+    if value.tzinfo is None:
+        raise argparse.ArgumentTypeError("시간대까지 적음(예: 2026-01-02T03:04:05+09:00)")
+    return value
 
 
 def _positive(text: str) -> int:
@@ -78,10 +90,20 @@ def build_parser() -> argparse.ArgumentParser:
     point = rewind.add_mutually_exclusive_group(required=True)
     point.add_argument("--savepoint", help="savepoint 폴더나 _metadata 파일")
     point.add_argument("--checkpoint-id", type=_positive, help="savepoint의 checkpoint 번호")
+    rewind.add_argument(
+        "--savepoint-time", type=_time, help="savepoint를 시작한 시각(예: 2026-01-02T03:04:05+09:00)"
+    )
+    rewind.add_argument(
+        "--independent-writers",
+        action="store_true",
+        help="이 표에 쓰는 다른 작업이 되돌릴 작업과 다른 데이터를 쓴다고 확인함",
+    )
     kafka = rewind.add_mutually_exclusive_group(required=True)
     kafka.add_argument("--kafka-offsets", help='savepoint의 위치 JSON({"토픽": {"0": 123}})')
     kafka.add_argument("--skip-kafka", action="store_true", help="Kafka 보존 확인을 건너뜀. 결과에 남음")
     rewind.add_argument("--kafka-bootstrap", help="Kafka 주소. --kafka-offsets와 함께 씀")
+
+    rewind.add_argument("--kafka-config", type=Path, help="인증 등 librdkafka 설정 JSON 파일")
 
     for command in (compare, rewind):
         command.add_argument("--json", type=Path, help="결과 JSON을 쓸 파일")
@@ -112,13 +134,17 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
         checkpoint_id = arguments.checkpoint_id
     problems = None
     if arguments.kafka_offsets:
-        problems = check_offsets(arguments.kafka_bootstrap, read_offsets(arguments.kafka_offsets))
+        problems = check_offsets(
+            arguments.kafka_bootstrap, read_offsets(arguments.kafka_offsets), arguments.kafka_config
+        )
     return rewinding.diagnose(
         load_iceberg(arguments.table).metadata,
         arguments.table,
         checkpoint_id,
         branch=arguments.branch,
         operator_id=arguments.operator_id,
+        savepoint_time=arguments.savepoint_time,
+        independent_writers=arguments.independent_writers,
         kafka_problems=problems,
     )
 
@@ -134,15 +160,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = _run(arguments)
     except Undecidable as error:
         result = _failed(str(error))
+    except (duckdb.ConversionException, duckdb.InvalidInputException, duckdb.OutOfRangeException) as error:
+        result = _failed(
+            f"값을 읽거나 형을 바꾸지 못함({type(error).__name__}). 행의 값이 섞일 수 있어 자세한 글은 가림"
+        )
     except Exception as error:
         # 도구가 멈춘 것을 「문제를 찾음」(1)과 섞지 않음
         result = _failed(f"{type(error).__name__}: {_redact(str(error))}")
     markdown = to_markdown(result)
-    if arguments.json:
-        arguments.json.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-    if arguments.markdown:
-        arguments.markdown.write_text(markdown)
     sys.stdout.write(markdown)
+    try:
+        if arguments.json:
+            arguments.json.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        if arguments.markdown:
+            arguments.markdown.write_text(markdown)
+    except OSError as error:
+        sys.stderr.write(f"결과 파일을 쓰지 못함: {error}\n")
+        return _EXIT["undecidable"]
     return _EXIT[result["verdict"]]
 
 

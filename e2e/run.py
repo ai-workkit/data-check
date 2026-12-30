@@ -13,6 +13,7 @@ import time
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -134,13 +135,21 @@ def start(table):
     return sql(table, create + INSERT.format(table=table), settings(table[-2:]))
 
 
+def savepoint_time(job, path):
+    """Flink가 적은 savepoint 시작 시각."""
+    latest = flink(f"/jobs/{job}/checkpoints")["latest"]["savepoint"]
+    expect(latest["external_path"] == path, latest)
+    return datetime.fromtimestamp(latest["trigger_timestamp"] / 1000, UTC).isoformat()
+
+
 def savepoint(job):
     trigger = flink(f"/jobs/{job}/savepoints", {"cancel-job": False})["request-id"]
     result = wait(
         "savepoint",
         lambda: (s := flink(f"/jobs/{job}/savepoints/{trigger}"))["status"]["id"] == "COMPLETED" and s,
     )
-    return result["operation"]["location"]
+    path = result["operation"]["location"]
+    return path, savepoint_time(job, path)
 
 
 def cancel(job):
@@ -150,9 +159,10 @@ def cancel(job):
     wait("작업 중지", lambda: flink(f"/jobs/{job}")["state"] == "CANCELED")
 
 
-def rewind(table, path):
+def rewind(table, point):
+    path, taken = point
     local = str(WORK / "state" / path.removeprefix("file:/").lstrip("/").removeprefix("state/"))
-    base = ["rewind", "--table", f"lake.shop.{table}", "--savepoint", local]
+    base = ["rewind", "--table", f"lake.shop.{table}", "--savepoint", local, "--savepoint-time", taken]
     code, result = check(*base, "--kafka-offsets", str(WORK / "offsets.json"), "--kafka-bootstrap", KAFKA)
     expect((code, result["verdict"]) == (1, "rollback_first"), result)
     if table.startswith("rollback"):
@@ -160,7 +170,7 @@ def rewind(table, path):
 
         opened = load_iceberg(f"lake.shop.{table}")
         opened.manage_snapshots().rollback_to_snapshot(result["rollback_snapshot_id"]).commit()
-        expect(sum(ids(table).values()) == 100, "되돌린 표는 100행")
+        expect(100 <= sum(ids(table).values()) <= 110, "되돌린 표는 savepoint까지의 행만 있음")
         code, again = check(*base, "--skip-kafka")
         expect((code, again["verdict"]) == (0, "safe"), again)
     job = sql(f"{table}-again", INSERT.format(table=table), settings(table[-2:], path))
@@ -185,9 +195,14 @@ def main():
     jobs = dict(zip(tables, pool.map(start, tables), strict=True))
     for table in tables:
         wait(f"{table} 100행", lambda t=table: sum(ids(t).values()) == 100)
-    points = {table: savepoint(job) for table, job in jobs.items()}
+    points = {table: savepoint(jobs[table]) for table in tables if table.startswith("naive")}
+    # 표에 아직 커밋되지 않은 데이터를 품은 savepoint도 확인함
+    produce(101, 110)
+    points |= {table: savepoint(jobs[table]) for table in tables if table.startswith("rollback")}
     # 표에 적히는 번호를 savepoint보다 충분히 앞서게 하려고 나눠 씀
-    for first in range(101, 201, 10):
+    for table in tables:
+        wait(f"{table} 110행", lambda t=table: sum(ids(t).values()) == 110)
+    for first in range(111, 201, 10):
         produce(first, first + 9)
         for table in tables:
             wait(f"{table} {first + 9}행", lambda t=table, n=first + 9: sum(ids(t).values()) == n)
@@ -234,6 +249,7 @@ def main():
     admin.delete_records([until])[until].result(30)
     code, result = check(
         "rewind", "--table", "lake.shop.rollback_v1", "--checkpoint-id", "1000000",
+        "--savepoint-time", datetime.now(UTC).isoformat(),
         "--kafka-offsets", str(WORK / "offsets.json"), "--kafka-bootstrap", KAFKA,
     )  # fmt: skip
     expect((code, result["verdict"]) == (1, "unsafe") and "100부터 149까지" in result["blockers"][0], result)

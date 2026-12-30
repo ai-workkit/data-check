@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from itertools import pairwise
 from typing import Any
 
@@ -56,9 +57,11 @@ def diagnose(
     *,
     branch: str = "main",
     operator_id: str | None = None,
+    savepoint_time: datetime | None = None,
+    independent_writers: bool = False,
     kafka_problems: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """`verdict`: safe(그대로 되돌림), rollback_first(표부터 되돌림), unsafe(되돌릴 수 없음)."""
+    """`verdict`: safe(그대로 되돌림), rollback_first(표부터 되돌림), unsafe(되돌리면 안 됨), undecidable."""
     commits = history(metadata, branch)
     written = [c for c in commits if CHECKPOINT_ID in c.summary]
     if not written:
@@ -80,8 +83,12 @@ def diagnose(
         )
 
     after = [c for c in mine if c.checkpoint_id > checkpoint_id]
+    before = [c for c in mine if c.checkpoint_id <= checkpoint_id]
+    doubts = _numbering_doubts(before, after, checkpoint_id, savepoint_time)
     warnings: list[str] = []
     blockers = [f"Kafka: {problem}" for problem in kafka_problems or ()]
+    if savepoint_time is None:
+        warnings.append("savepoint 시각을 받지 않아 번호만으로 앞뒤를 가림")
     unchecked = ["이 표를 이어 읽는 뒤 단계(증분 조회, 스트리밍 읽기)가 있는지"]
     if kafka_problems is None:
         unchecked.append("savepoint의 Kafka 위치가 아직 보존돼 있는지")
@@ -103,14 +110,18 @@ def diagnose(
             warnings.append("되돌릴 구간의 파일 합치기 결과도 사라짐. 데이터는 그대로이고 다시 합치면 됨")
         if target is not None and target.snapshot.schema_id != span[0].snapshot.schema_id:
             warnings.append("그 사이 표의 열이 바뀜. 스냅샷을 되돌려도 열 정의는 지금 것으로 남음")
-    before = [c for c in mine if c.checkpoint_id <= checkpoint_id]
-    if before and before[0].checkpoint_id < checkpoint_id:
-        warnings.append(
-            f"savepoint 번호 {checkpoint_id}로 커밋한 스냅샷이 없고 그 앞은 {before[0].checkpoint_id}번. "
-            "그 사이 데이터가 없었거나 뒤 커밋에 합쳐졌을 수 있음"
+    # 새 배포에서 operator id가 바뀌었다면 되돌려도 남는 커밋이 같은 데이터를 이미 쓴 것일 수 있음
+    first = commits.index(after[-1]) + 1 if after else 0
+    kept = (
+        [c for c in commits[first : commits.index(before[0])] if c.operation != "replace"] if before else []
+    )
+    if kept and not independent_writers:
+        doubts.append(
+            f"이 작업의 savepoint 앞 커밋보다 나중에 다른 작업이 쓴 커밋이 {len(kept)}개 남음. 같은 데이터를 "
+            "쓴 것이면 되돌린 뒤 중복됨. 무관한 작업이 확실하면 --independent-writers를 줌"
         )
 
-    verdict = "unsafe" if blockers else "rollback_first" if after else "safe"
+    verdict = "unsafe" if blockers else "undecidable" if doubts else "rollback_first" if after else "safe"
     return {
         "schema": "data-check.rewind/v1",
         "verdict": verdict,
@@ -123,12 +134,41 @@ def diagnose(
         "records_added_after_savepoint": sum(int(c.summary.get("added-records", 0)) for c in after),
         "current_snapshot_id": commits[0].snapshot.snapshot_id,
         "rollback_snapshot_id": target.snapshot.snapshot_id if target else None,
-        "other_commits": [{"snapshot_id": c.snapshot.snapshot_id, "operation": c.operation} for c in others],
+        "other_commits": [
+            {"snapshot_id": c.snapshot.snapshot_id, "operation": c.operation} for c in [*others, *kept]
+        ],
+        "savepoint_time": savepoint_time.isoformat() if savepoint_time else None,
         "blockers": blockers,
+        "doubts": doubts,
         "warnings": warnings,
         "unchecked": unchecked,
         "plan": _plan(table, branch, commits[0], target) if verdict == "rollback_first" and target else [],
     }
+
+
+def _numbering_doubts(
+    before: Sequence[_Commit], after: Sequence[_Commit], checkpoint_id: int, savepoint_time: datetime | None
+) -> list[str]:
+    """번호로 가린 앞뒤를 믿을 수 없는 까닭. 상태 없이 새로 시작한 작업은 번호를 1부터 다시 셈."""
+    if savepoint_time is None:
+        if before and before[0].checkpoint_id == checkpoint_id:
+            return []
+        return [
+            f"savepoint 번호 {checkpoint_id}로 커밋한 스냅샷이 없어 번호만으로는 앞뒤를 가릴 수 없음. "
+            "savepoint를 만든 시각을 --savepoint-time으로 줌"
+        ]
+    late = [c for c in before if c.checkpoint_id < checkpoint_id and _committed(c) > savepoint_time]
+    early = [c for c in after if _committed(c) < savepoint_time]
+    if late or early:
+        return [
+            f"번호와 시각이 어긋나는 커밋이 {len(late) + len(early)}개 있음. "
+            "작업을 상태 없이 새로 시작해 번호를 다시 센 표이거나 savepoint 시각을 잘못 적음"
+        ]
+    return []
+
+
+def _committed(commit: _Commit) -> datetime:
+    return datetime.fromtimestamp(commit.snapshot.timestamp_ms / 1000, UTC)
 
 
 def _plan(table: str, branch: str, head: _Commit, target: _Commit) -> list[str]:
@@ -141,6 +181,7 @@ def _plan(table: str, branch: str, head: _Commit, target: _Commit) -> list[str]:
         move = f"ALTER TABLE {table} REPLACE BRANCH `{branch}` AS OF VERSION {target_id}"
     return [
         "Flink 작업을 멈추고 이 표에 쓰는 것이 없는지 확인",
+        f"진단을 한 번 더 돌려 표의 현재 스냅샷이 그대로 {head_id}인지 확인. 다르면 새 결과를 따름",
         "Spark SQL로 지금 상태에 이름표를 붙임: "
         f"ALTER TABLE {table} CREATE TAG `{tag}` AS OF VERSION {head_id}",
         f"Spark SQL로 표를 되돌림: {move}",

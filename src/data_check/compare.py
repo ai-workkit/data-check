@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -86,12 +86,31 @@ def _compare(
     right = open_source(connection, right_spec, "right_db")
     left_types = _describe(connection, left.relation)
     right_types = _describe(connection, right.relation)
-    only_left, only_right, columns = _match_columns(left_types, right_types, options)
-    select = ", ".join(f"CAST({quote(c)} AS {t}) AS {quote(c)}" for c, t in columns.items())
+    only_left, only_right, matched = _match_columns(left_types, right_types, options)
+    for column in sorted((left.lossy | right.lossy) & matched.keys() - options.tolerance.keys()):
+        raise Undecidable(
+            f"열 {column}은 자릿수를 정하지 않은 numeric이라 읽을 때 값이 깎임. "
+            "허용 오차를 적거나, 자릿수를 정해 바꾼 뷰를 비교함"
+        )
+    # 사용자 열 이름이 아래 SQL의 이름(kind, n, seen 등)과 겹치지 않게 c0, c1로 바꿔 담음
+    short = {column: f"c{number}" for number, column in enumerate(matched)}
+    original = {name: column for column, name in short.items()}
+    columns = {short[column]: shared for column, shared in matched.items()}
+    select = ", ".join(f"CAST({quote(c)} AS {t}) AS {short[c]}" for c, t in matched.items())
     where = f" WHERE ({options.where})" if options.where else ""
+    asked, options = (
+        options,
+        replace(
+            options,
+            keys=[short[k] for k in options.keys],
+            tolerance={short[c]: v for c, v in options.tolerance.items() if c in short},
+            lag_column=short[options.lag_column] if options.lag_column else None,
+        ),
+    )
     counts = {}
     for side, source in (("l", left), ("r", right)):
-        connection.execute(f"CREATE TABLE {side} AS SELECT {select} FROM {source.relation}{where}")
+        rows = f"(SELECT * FROM {source.relation}{where})"
+        connection.execute(f"CREATE TABLE {side} AS SELECT {select} FROM {rows}")
         counts[side] = _scalar(connection, f"SELECT count(*) FROM {side}")
 
     _classify(connection, columns, options, started)
@@ -117,6 +136,8 @@ def _compare(
     unknown = []
     if not counts["l"] and not counts["r"]:
         unknown.append("양쪽 모두 0행이라 비교한 것이 없음")
+    if left.relation == right.relation:
+        unknown.append("양쪽이 같은 표의 같은 시점이라 비교한 것이 없음")
     if totals["ambiguous"]:
         unknown.append(f"같은 키가 여러 행이라 허용 오차로 짝을 지을 수 없는 키 {totals['ambiguous']}건")
     if pending:
@@ -128,16 +149,16 @@ def _compare(
         "started_at": started.isoformat(),
         "left": {"source": left.spec, "snapshot_id": left.snapshot_id, "rows": counts["l"]},
         "right": {"source": right.spec, "snapshot_id": right.snapshot_id, "rows": counts["r"]},
-        "keys": list(options.keys),
-        "where": options.where,
-        "compared_columns": list(columns),
-        "ignored_columns": list(options.ignore),
-        "tolerance": dict(options.tolerance),
+        "keys": list(asked.keys),
+        "where": asked.where,
+        "compared_columns": list(matched),
+        "ignored_columns": list(asked.ignore),
+        "tolerance": dict(asked.tolerance),
         "columns_only_in_left": only_left,
         "columns_only_in_right": only_right,
         "differences": {**totals, "pending": pending},
-        "changed_columns": changed_columns,
-        "samples": _samples(connection, columns, options),
+        "changed_columns": {original[c]: count for c, count in changed_columns.items()},
+        "samples": _samples(connection, columns, options, original),
     }
 
 
@@ -250,7 +271,9 @@ def _differs(column: str, tolerance: float | None) -> str:
     a, b = f"a.{quote(column)}", f"b.{quote(column)}"
     if tolerance is None:
         return f"{a} IS DISTINCT FROM {b}"
-    return f"({a} IS DISTINCT FROM {b} AND coalesce(abs({a} - {b}) > {tolerance!r}, true))"
+    # 1.01 - 1.0처럼 부동소수 뺄셈에서 생기는 아주 작은 넘침은 허용 오차 안으로 침
+    limit = tolerance * (1 + 1e-6)
+    return f"({a} IS DISTINCT FROM {b} AND coalesce(abs({a} - {b}) > {limit!r}, true))"
 
 
 def _changed_columns(
@@ -276,8 +299,12 @@ def _pairs(options: Options) -> str:
 
 
 def _samples(
-    connection: duckdb.DuckDBPyConnection, columns: Mapping[str, str], options: Options
+    connection: duckdb.DuckDBPyConnection,
+    columns: Mapping[str, str],
+    options: Options,
+    original: Mapping[str, str],
 ) -> dict[str, list[dict[str, Any]]]:
+    names = [original[k] for k in options.keys]
     keys = ", ".join(quote(k) for k in options.keys)
     samples: dict[str, list[dict[str, Any]]] = {}
     for kind in ("missing", "extra", "duplicated", "changed", "ambiguous"):
@@ -286,7 +313,7 @@ def _samples(
             f"ORDER BY ALL LIMIT {int(options.samples)}"
         ).fetchall()
         if rows:
-            samples[kind] = [dict(zip(options.keys, map(_plain, row), strict=True)) for row in rows]
+            samples[kind] = [dict(zip(names, map(_plain, row), strict=True)) for row in rows]
     values = [c for c in columns if c not in options.keys]
     if options.show_values and values and "changed" in samples:
         shown = ", ".join(
@@ -298,9 +325,9 @@ def _samples(
             f"SELECT {picked}, {shown} FROM {_pairs(options)} ORDER BY {picked} LIMIT {int(options.samples)}"
         ).fetchall():
             size = len(options.keys)
-            entry: dict[str, Any] = dict(zip(options.keys, map(_plain, row[:size]), strict=True))
+            entry: dict[str, Any] = dict(zip(names, map(_plain, row[:size]), strict=True))
             entry["values"] = {
-                column: {"left": _plain(row[size + 3 * i]), "right": _plain(row[size + 3 * i + 1])}
+                original[column]: {"left": _plain(row[size + 3 * i]), "right": _plain(row[size + 3 * i + 1])}
                 for i, column in enumerate(values)
                 if row[size + 3 * i + 2]
             }

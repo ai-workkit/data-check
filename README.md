@@ -46,6 +46,8 @@ data-check compare \
 - 빠진 키, 더 생긴 키, 행 수가 다른 키(중복), 값이 다른 키를 따로 셈
 - 결과에는 키만 보임. 달라진 값까지 보려면 `--show-values`를 줌
 - 아직 도착하지 않은 행이 있을 수 있으면 `--lag-column updated_at --lag 10m`을 줌. 최근 10분 안에 바뀐 행의 차이는 실패 대신 판정 불가로 셈
+- Postgres의 자릿수 없는 `numeric`은 읽을 때 값이 깎여 비교를 멈춤. 허용 오차를 주거나 자릿수를 정한 뷰를 비교함
+- JSON은 글자 그대로, MAP은 항목 순서까지 비교함. 뜻은 같고 표기만 달라도 차이로 셈
 - 숫자 형이 달라 값이 깎일 수 있으면 비교를 멈춤. `--tolerance`를 준 열만 오차를 두고 비교함
 
 Flink 코드 변경을 확인하는 순서
@@ -62,17 +64,21 @@ Flink 코드 변경을 확인하는 순서
 data-check rewind \
   --table lake.shop.orders \
   --savepoint /savepoints/savepoint-ab12cd-34ef \
+  --savepoint-time 2026-01-02T03:04:05+09:00 \
   --kafka-offsets offsets.json --kafka-bootstrap kafka:9092
 ```
 
 - `offsets.json`은 savepoint에 적힌 위치: `{"orders": {"0": 1200, "1": 1187}}`. Flink의 [State Processor API](https://nightlies.apache.org/flink/flink-docs-stable/docs/libs/state_processor_api/)로 뽑음
+- `--savepoint-time`은 savepoint를 시작한 시각. 작업을 상태 없이 새로 시작하면 체크포인트 번호가 1부터 다시 시작돼 번호만으로는 앞뒤를 틀릴 수 있음. 표에 savepoint 번호로 쓴 커밋이 없으면 꼭 필요함
+- 인증이 필요한 Kafka는 librdkafka 설정을 JSON 파일에 적어 `--kafka-config`로 줌
 - Kafka를 확인하지 않으려면 `--skip-kafka`를 적음. 확인하지 않았다는 사실이 결과에 남음
 - savepoint가 S3에 있으면 `_metadata` 파일만 내려받거나 `--checkpoint-id`로 번호를 적음
 
 | 결과 | 뜻 |
 |---|---|
-| 그대로 되돌려도 됨 | 표에 savepoint보다 뒤에 쓴 커밋이 없음 |
+| 그대로 되돌려도 됨 | 이 작업이 savepoint보다 뒤에 쓴 커밋이 없고, 다른 작업이 뒤에 쓴 커밋도 없거나 무관하다고 확인함 |
 | 표부터 되돌려야 함 | 뒤에 쓴 커밋이 있음. 되돌릴 스냅샷 번호와 순서를 알려 줌 |
+| 판정 불가 | 번호와 시각이 어긋나거나, savepoint 뒤에 다른 작업이 쓴 커밋이 남음. 무관한 작업이면 `--independent-writers`를 줌 |
 | 되돌리면 안 됨 | 되돌릴 스냅샷이 없거나, 다른 작업이 쓴 커밋이 함께 사라지거나, Kafka 데이터가 이미 지워짐 |
 
 ### 표를 그대로 두고 되돌리면 생기는 일
@@ -94,10 +100,10 @@ Flink 2.1.3과 Iceberg 1.12.0에서 잰 결과. 100행을 쓰고 savepoint를 �
 |---|---|
 | 0 | 통과, 또는 그대로 되돌려도 됨 |
 | 1 | 차이를 찾음, 표부터 되돌려야 함, 되돌리면 안 됨 |
-| 2 | 확인하지 못함. 접속 실패, 0행 비교, 잘못 적은 명령도 여기에 들어감 |
+| 2 | 확인하지 못함. 접속 실패, 0행 비교, 같은 시점끼리의 비교, 결과 파일 쓰기 실패, 잘못 적은 명령도 여기에 들어감 |
 
 ## 확인한 것과 못 한 것
 
 - 확인함: Kafka 4.3, Flink 2.1, Iceberg REST 카탈로그, S3 호환 저장소, equality delete가 있는 표, 로컬 Postgres
-- 확인하지 못함: AWS Glue 카탈로그와 실제 S3, Google Cloud Storage와 Azure(읽지 않음), 수억 행 규모의 표, DB 전환을 실제로 일으킨 상황, 다른 Flink·Iceberg 판
+- 확인하지 못함: AWS Glue 카탈로그와 실제 S3, Google Cloud Storage와 Azure(읽지 않음), 수억 행 규모의 표, DB 전환을 실제로 일으킨 상황, 다른 Flink·Iceberg 판, 압축(compact) 토픽에서 중간에 지워진 레코드
 - 두 표를 임시 파일에 통째로 옮겨 담아 비교함. 큰 표는 `--where`로 구간을 나누고 `--memory-limit`을 줌

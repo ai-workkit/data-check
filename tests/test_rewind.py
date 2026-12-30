@@ -1,5 +1,7 @@
 import json
 import struct
+import time
+from datetime import UTC, datetime
 
 import pyarrow as pa
 import pytest
@@ -37,7 +39,7 @@ def check(table, checkpoint, **options):
 
 def test_nothing_after_the_savepoint_is_safe(table):
     flink(table, 3)
-    result = check(table, 3, kafka_problems=[])
+    result = check(table, 3, kafka_problems=[], savepoint_time=datetime.now(UTC))
     assert (result["verdict"], result["plan"], result["warnings"]) == ("safe", [], [])
 
 
@@ -58,7 +60,9 @@ def test_commits_after_the_savepoint_need_a_rollback_first(table):
 def test_missing_checkpoint_number_is_reported(table):
     flink(table, 3)
     flink(table, 9)
-    assert "5로 커밋한 스냅샷이 없고" in check(table, 5)["warnings"][0]
+    result = check(table, 5)
+    assert result["verdict"] == "undecidable"
+    assert "5로 커밋한 스냅샷이 없어" in result["doubts"][0]
 
 
 def test_other_writer_blocks_the_rollback(table):
@@ -67,9 +71,10 @@ def test_other_writer_blocks_the_rollback(table):
     table.append(DATA)
     result = check(table, 3)
     assert (result["verdict"], len(result["other_commits"])) == ("unsafe", 1)
-    # savepoint보다 앞서 쓴 것은 되돌려도 남으므로 막지 않음
+    # 되돌려도 남는 커밋은 사라지지 않지만 같은 데이터를 쓴 것인지 알 수 없음
     flink(table, 5)
-    assert check(table, 4)["verdict"] == "rollback_first"
+    assert check(table, 4)["verdict"] == "undecidable"
+    assert check(table, 4, independent_writers=True)["verdict"] == "rollback_first"
 
 
 def test_two_flink_writers_need_a_choice(table):
@@ -78,7 +83,7 @@ def test_two_flink_writers_need_a_choice(table):
     flink(table, 4, "sink-a")
     with pytest.raises(Undecidable, match="여럿"):
         check(table, 3)
-    assert check(table, 3, operator_id="sink-a")["verdict"] == "rollback_first"
+    assert check(table, 3, operator_id="sink-a")["verdict"] == "undecidable"
     assert check(table, 7, operator_id="sink-b")["verdict"] == "unsafe"
     with pytest.raises(Undecidable):
         check(table, 3, operator_id="sink-c")
@@ -163,3 +168,39 @@ def test_command_line_writes_both_reports(table, tmp_path, capsys):
     with pytest.raises(SystemExit) as stopped:
         main(["rewind", "--table", "lake.shop.orders", "--checkpoint-id", "4"])
     assert stopped.value.code == 2
+
+
+def moment():
+    """앞뒤 커밋과 밀리초 단위로 갈리는 시각."""
+    time.sleep(0.005)
+    now = datetime.now(UTC)
+    time.sleep(0.005)
+    return now
+
+
+def test_time_settles_a_quiet_savepoint(table):
+    flink(table, 3)
+    now = moment()
+    flink(table, 9)
+    assert check(table, 5, savepoint_time=now)["verdict"] == "rollback_first"
+    assert check(table, 12, savepoint_time=moment())["verdict"] == "safe"
+
+
+def test_new_deployment_with_another_operator_is_not_safe(table):
+    flink(table, 9, "old-uid")
+    flink(table, 10, "old-uid")
+    flink(table, 11, "new-uid")
+    result = check(table, 10, operator_id="old-uid")
+    assert (result["verdict"], len(result["other_commits"])) == ("undecidable", 1)
+    assert check(table, 10, operator_id="old-uid", independent_writers=True)["verdict"] == "safe"
+
+
+def test_restart_hidden_by_expired_snapshots_is_not_safe(table):
+    flink(table, 500)
+    old = table.current_snapshot().snapshot_id
+    now = moment()
+    flink(table, 1)
+    flink(table, 2)
+    table.maintenance.expire_snapshots().by_id(old).commit()
+    assert check(table, 500)["verdict"] == "undecidable"
+    assert "어긋나는" in check(table, 500, savepoint_time=now)["doubts"][0]

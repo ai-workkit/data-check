@@ -29,14 +29,32 @@ def read_offsets(path: str) -> Offsets:
     return offsets
 
 
-def check_offsets(bootstrap: str, offsets: Offsets) -> list[str]:
+def _read_config(path: Path | None) -> dict[str, Any]:
+    if path is None:
+        return {}
+    try:
+        config = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        # 비밀번호가 든 파일이라 내용은 옮기지 않음
+        raise Undecidable(f"Kafka 설정 파일을 읽지 못함: {path} ({type(error).__name__})") from None
+    if not isinstance(config, dict):
+        raise Undecidable(f"Kafka 설정 파일은 이름과 값의 묶음이어야 함: {path}")
+    return config
+
+
+def check_offsets(bootstrap: str, offsets: Offsets, config: Path | None = None) -> list[str]:
     """다시 읽을 수 없는 까닭. 비어 있으면 모든 위치가 남아 있음."""
     try:
         from confluent_kafka import Consumer, KafkaException, TopicPartition
     except ImportError as error:
         raise Undecidable("Kafka를 확인하려면 kafka 추가 기능을 설치해야 함") from error
     consumer: Any = Consumer(
-        {"bootstrap.servers": bootstrap, "group.id": "data-check", "enable.auto.commit": False}
+        {
+            "group.id": "data-check",
+            **_read_config(config),
+            "bootstrap.servers": bootstrap,
+            "enable.auto.commit": False,
+        }
     )
     try:
         problems = []

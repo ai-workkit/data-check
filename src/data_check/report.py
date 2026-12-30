@@ -64,6 +64,7 @@ def _rewind(result: dict[str, Any]) -> list[str]:
     ]
     for title, key in (
         ("막는 것", "blockers"),
+        ("가릴 수 없는 것", "doubts"),
         ("주의", "warnings"),
         ("확인하지 않은 것", "unchecked"),
     ):

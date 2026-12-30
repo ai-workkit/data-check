@@ -35,6 +35,8 @@ class Source:
     spec: str
     relation: str
     snapshot_id: int | None = None
+    # 읽으면서 값이 깎이는 열. 허용 오차를 적은 때만 비교함
+    lossy: frozenset[str] = frozenset()
 
 
 def load_iceberg(name: str) -> Table:
@@ -58,12 +60,15 @@ def open_source(connection: duckdb.DuckDBPyConnection, spec: str, alias: str) ->
     if kind == "postgres":
         return _open_postgres(connection, spec, rest, alias)
     if kind == "parquet":
-        return Source(spec, f"read_parquet({literal(rest)})")
+        # 파일마다 열이 다르면 첫 파일에 맞춰 버리는 대신 모두 합쳐 읽음
+        return Source(spec, f"read_parquet({literal(rest)}, union_by_name=true)")
     raise Undecidable(f"모르는 종류 {kind}. iceberg, postgres, parquet만 읽음")
 
 
 def _open_iceberg(connection: duckdb.DuckDBPyConnection, spec: str, rest: str, alias: str) -> Source:
-    name, _, ref = rest.partition("@")
+    name, marked, ref = rest.partition("@")
+    if marked and not ref:
+        raise Undecidable(f"@ 뒤가 비어 있음: {spec}. 스냅샷 번호나 태그가 든 변수가 비었는지 확인")
     table = load_iceberg(name)
     metadata = table.metadata
     if ref.isdigit():
@@ -134,4 +139,18 @@ def _open_postgres(connection: duckdb.DuckDBPyConnection, spec: str, rest: str, 
     except duckdb.Error:
         # DuckDB의 오류 글에는 비밀번호가 든 접속 주소가 섞일 수 있어 옮기지 않음
         raise Undecidable(f"Postgres에 접속하지 못함. 환경 변수 {variable}의 주소와 권한을 확인") from None
-    return Source(spec, f"{quote(alias)}.{quote(schema or 'public')}.{quote(name)}")
+    schema = schema or "public"
+    # 자릿수가 없거나 38자리를 넘는 numeric은 DuckDB가 DOUBLE로 읽어 값이 깎임
+    query = (
+        "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
+        "JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+        f"WHERE n.nspname = {literal(schema)} AND c.relname = {literal(name)} "
+        "AND a.attnum > 0 AND NOT a.attisdropped"
+    )
+    relation = f"{quote(alias)}.{quote(schema)}.{quote(name)}"
+    original = dict(
+        connection.execute(f"SELECT * FROM postgres_query({literal(alias)}, {literal(query)})").fetchall()
+    )
+    read = connection.execute(f"DESCRIBE SELECT * FROM {relation}").fetchall()
+    lossy = {c for c, t, *_ in read if "DOUBLE" in t and original.get(c, "").startswith("numeric")}
+    return Source(spec, relation, lossy=frozenset(lossy))

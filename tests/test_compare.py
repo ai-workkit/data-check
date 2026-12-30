@@ -174,8 +174,15 @@ def test_iceberg_snapshots_and_tags(lake: Catalog):
         result = compare(left, name, Options(keys=["id"]))
         assert (result["verdict"], result["differences"]["extra"]) == ("fail", 1)
         assert result["left"]["snapshot_id"] == before
-    assert compare(name, f"{name}@main", Options(keys=["id"]))["verdict"] == "pass"
-    for wrong in (f"{name}@nope", f"{name}@1", "iceberg:lake.shop.none", "iceberg:orders"):
+    # 자기 자신과 비교한 것은 통과가 아님
+    assert compare(name, f"{name}@main", Options(keys=["id"]))["verdict"] == "undecidable"
+    table.manage_snapshots().rollback_to_snapshot(before).commit()
+    table.append(pa.table({"id": pa.array([3]), "v": ["c"]}))
+    assert (
+        compare(name, f"{name}@{table.metadata.snapshots[1].snapshot_id}", Options(keys=["id"]))["verdict"]
+        == "pass"
+    )
+    for wrong in (f"{name}@", f"{name}@nope", f"{name}@1", "iceberg:lake.shop.none", "iceberg:orders"):
         with pytest.raises(Undecidable):
             compare(wrong, name, Options(keys=["id"]))
 
@@ -211,3 +218,61 @@ def test_postgres_errors_do_not_show_the_password(postgres, monkeypatch, capsys)
         == 2
     )
     assert "secret-pass" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["kind", "KIND", "n", "seen", "ln", "rn", "pending", "c0", "c1", "g", "l"])
+def test_key_names_do_not_collide_with_internal_names(pair, name):
+    left = {name: [1, 2, 3, 3], "id": [1, 2, 3, 3], "v": [1, 2, 3, 3]}
+    right = {name: [1, 4, 3], "id": [1, 4, 3], "v": [9, 4, 3]}
+    result = pair(left, right, keys=[name, "id"], show_values=True)
+    assert result["differences"] == {
+        "missing": 1, "extra": 1, "duplicated": 1, "changed": 1, "ambiguous": 0, "pending": 0,
+    }  # fmt: skip
+    assert result["samples"]["changed"] == [{name: 1, "id": 1, "values": {"v": {"left": 1, "right": 9}}}]
+    assert pair(left, left, keys=[name, "id"], where=f'"{name}" < 9')["verdict"] == "pass"
+
+
+def test_tolerance_ignores_float_subtraction_noise(pair):
+    left, right = {"id": [1, 2], "v": [1.0, 1.0]}, {"id": [1, 2], "v": [1.01, 1.0101]}
+    assert pair(left, right, tolerance={"v": 0.01})["samples"]["changed"] == [{"id": 2}]
+
+
+def test_parquet_files_with_different_columns_are_all_read(tmp_path):
+    pq.write_table(pa.table({"id": [1], "v": [1]}), tmp_path / "a1.parquet")
+    pq.write_table(pa.table({"id": [2], "v": [2], "new": [1]}), tmp_path / "a2.parquet")
+    pq.write_table(pa.table({"id": [3], "v": [1.6]}), tmp_path / "b2.parquet")
+    pq.write_table(pa.table({"id": [1, 2], "v": [1, 2]}), tmp_path / "right.parquet")
+    right = f"parquet:{tmp_path}/right.parquet"
+    result = compare(f"parquet:{tmp_path}/a*.parquet", right, Options(keys=["id"]))
+    assert (result["verdict"], result["columns_only_in_left"]) == ("fail", ["new"])
+    with pytest.raises(Undecidable):
+        compare(f"parquet:{tmp_path}/[ab]*.parquet", right, Options(keys=["id"], ignore=["new"]))
+
+
+def test_postgres_numeric_without_precision_needs_a_tolerance(postgres, monkeypatch):
+    monkeypatch.setenv("SHOP_DSN", postgres)
+    writer = duckdb.connect()
+    writer.execute("LOAD postgres")
+    writer.execute(f"ATTACH '{postgres}' AS pg (TYPE postgres)")
+    for name, cents in (("n1", "01"), ("n2", "99")):
+        writer.execute(
+            f"CALL postgres_execute('pg', 'CREATE TABLE {name} AS SELECT 1::bigint AS id, "
+            f"12345678901234567.{cents}::numeric AS amount, 1.5::float8 AS rate')"
+        )
+    left, right = "postgres:SHOP_DSN/n1", "postgres:SHOP_DSN/public.n2"
+    with pytest.raises(Undecidable, match="amount"):
+        compare(left, right, Options(keys=["id"]))
+    assert compare(left, right, Options(keys=["id"], ignore=["amount"]))["verdict"] == "pass"
+    assert compare(left, right, Options(keys=["id"], tolerance={"amount": 1}))["verdict"] == "pass"
+
+
+def test_row_values_stay_out_of_errors_and_file_failures_are_not_differences(tmp_path, capsys):
+    pq.write_table(pa.table({"id": ["zebra-1"]}), tmp_path / "a.parquet")
+    pq.write_table(pa.table({"id": ["zebra-1"]}), tmp_path / "b.parquet")
+    base = ["compare", "--left", f"parquet:{tmp_path}/a.parquet", "--right", f"parquet:{tmp_path}/b.parquet"]
+    base += ["--key", "id"]
+    assert main([*base, "--where", "CAST(id AS INT) > 0"]) == 2
+    assert main([*base, "--where", "error('x' || id)"]) == 2
+    assert "zebra" not in capsys.readouterr().out
+    assert main([*base, "--json", str(tmp_path / "none" / "r.json")]) == 2
+    assert "통과" in capsys.readouterr().out
