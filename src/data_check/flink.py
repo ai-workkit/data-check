@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import struct
+from collections.abc import Iterable
 from pathlib import Path
 
 from data_check.errors import Undecidable
@@ -14,13 +16,35 @@ _HEADER = struct.Struct(">Iiq")
 _VERSIONS = range(2, 7)
 
 
+def _metadata_file(path: str) -> Path:
+    file = Path(path.removeprefix("file://"))
+    return file / "_metadata" if file.is_dir() else file
+
+
+def read_waiting_manifests(path: str, folders: Iterable[str]) -> dict[str, int]:
+    """savepoint가 품은, 아직 표에 커밋되지 않은 manifest의 경로와 checkpoint 번호.
+
+    Iceberg의 두 sink는 manifest 경로를 상태에 글자 그대로 적고 파일 이름에 번호를 넣음
+    (jobId-operatorId-subtask-attempt-checkpointId-count.avro). 상태가 작으면 `_metadata` 안에 있음.
+    """
+    file = _metadata_file(path)
+    try:
+        content = file.read_bytes()
+    except OSError as error:
+        raise Undecidable(f"savepoint를 읽지 못함: {file} ({error.strerror})") from error
+    found = {}
+    for folder in folders:
+        pattern = re.escape(folder.rstrip("/").encode()) + rb"/[^\x00-\x1f]*?-\d{5}-\d+-(\d+)-\d{5}\.avro"
+        for match in re.finditer(pattern, content):
+            found[match[0].decode(errors="replace")] = int(match[1])
+    return found
+
+
 def read_checkpoint_id(path: str) -> int:
     """`_metadata` 파일이나 그 파일이 든 폴더에서 checkpoint 번호를 읽음."""
     if "://" in path and not path.startswith("file://"):
         raise Undecidable(f"원격 savepoint는 직접 읽지 못함: {path}. _metadata를 내려받거나 번호를 적음")
-    file = Path(path.removeprefix("file://"))
-    if file.is_dir():
-        file /= "_metadata"
+    file = _metadata_file(path)
     try:
         with file.open("rb") as stream:
             header = stream.read(_HEADER.size)

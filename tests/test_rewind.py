@@ -9,7 +9,7 @@ from pyiceberg.catalog import Catalog
 
 from data_check.cli import main
 from data_check.errors import Undecidable
-from data_check.flink import read_checkpoint_id
+from data_check.flink import read_checkpoint_id, read_waiting_manifests
 from data_check.kafka import read_offsets
 from data_check.rewind import diagnose
 
@@ -182,8 +182,10 @@ def test_time_settles_a_quiet_savepoint(table):
     flink(table, 3)
     now = moment()
     flink(table, 9)
-    assert check(table, 5, savepoint_time=now)["verdict"] == "rollback_first"
-    assert check(table, 12, savepoint_time=moment())["verdict"] == "safe"
+    result = check(table, 5, savepoint_time=now, waiting={})
+    assert (result["verdict"], len(result["warnings"])) == ("rollback_first", 1)
+    assert check(table, 12, savepoint_time=moment(), waiting={})["verdict"] == "safe"
+    assert check(table, 5, savepoint_time=now)["verdict"] == "undecidable"
 
 
 def test_new_deployment_with_another_operator_is_not_safe(table):
@@ -204,3 +206,28 @@ def test_restart_hidden_by_expired_snapshots_is_not_safe(table):
     table.maintenance.expire_snapshots().by_id(old).commit()
     assert check(table, 500)["verdict"] == "undecidable"
     assert "어긋나는" in check(table, 500, savepoint_time=now)["doubts"][0]
+
+
+def test_deleted_waiting_manifests_block_the_rewind(table, tmp_path):
+    flink(table, 3)
+    now = moment()
+    flink(table, 9)
+    folder = f"{table.metadata.location}/metadata"
+    name = f"{folder}/job-sink-00000-0-{{}}-00001.avro"
+    # 앞의 길이 바이트가 글자로 보여도 경로만 뽑아야 함
+    state = b"p" + name.format(3).encode() + b"\x02p" + name.format(5).encode() + b"\x00"
+    (tmp_path / "_metadata").write_bytes(metadata(checkpoint=5) + state)
+    assert read_waiting_manifests(str(tmp_path), [table.metadata.location]) == {
+        name.format(3): 3, name.format(5): 5,
+    }  # fmt: skip
+    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--savepoint", str(tmp_path)]
+    base += ["--savepoint-time", now.isoformat(), "--json", str(tmp_path / "r.json")]
+    assert main(base) == 1
+    result = json.loads((tmp_path / "r.json").read_text())
+    assert (result["verdict"], result["plan"]) == ("unsafe", [])
+    assert "임시 파일이 이미 지워짐" in result["blockers"][0]
+    # 이미 커밋된 3번 파일은 없어도 됨
+    with table.io.new_output(name.format(5)).create() as stream:
+        stream.write(b"x")
+    assert main(base) == 1
+    assert json.loads((tmp_path / "r.json").read_text())["verdict"] == "rollback_first"

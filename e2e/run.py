@@ -32,6 +32,7 @@ from confluent_kafka import Producer, TopicPartition  # noqa: E402
 from confluent_kafka.admin import AdminClient, NewTopic  # noqa: E402
 from pyiceberg.catalog import load_catalog  # noqa: E402
 
+from data_check.flink import read_waiting_manifests  # noqa: E402
 from data_check.sources import open_source  # noqa: E402
 
 KAFKA = "127.0.0.1:19092"
@@ -159,20 +160,37 @@ def cancel(job):
     wait("작업 중지", lambda: flink(f"/jobs/{job}")["state"] == "CANCELED")
 
 
+def local(path):
+    return str(WORK / "state" / path.removeprefix("file:/").lstrip("/").removeprefix("state/"))
+
+
+def stuck(table, job):
+    """커밋을 기다리던 파일이 지워진 savepoint로는 작업이 시작되지 못함을 확인함."""
+    wait(f"{table} 실패", lambda: "NotFoundException" in json.dumps(flink(f"/jobs/{job}/exceptions")))
+    expect(restarted(job) == 0, f"{table}이 시작됨")
+    cancel(job)
+
+
 def rewind(table, point):
     path, taken = point
-    local = str(WORK / "state" / path.removeprefix("file:/").lstrip("/").removeprefix("state/"))
-    base = ["rewind", "--table", f"lake.shop.{table}", "--savepoint", local, "--savepoint-time", taken]
+    base = ["rewind", "--table", f"lake.shop.{table}", "--savepoint", local(path), "--savepoint-time", taken]
     code, result = check(*base, "--kafka-offsets", str(WORK / "offsets.json"), "--kafka-bootstrap", KAFKA)
-    expect((code, result["verdict"]) == (1, "rollback_first"), result)
-    if table.startswith("rollback"):
+    expected = "unsafe" if table.startswith("waiting") else "rollback_first"
+    expect((code, result["verdict"]) == (1, expected), result)
+    if expected == "unsafe":
+        expect("임시 파일이 이미 지워짐" in result["blockers"][0], result)
+    if not table.startswith("naive"):
         from data_check.sources import load_iceberg
 
         opened = load_iceberg(f"lake.shop.{table}")
         opened.manage_snapshots().rollback_to_snapshot(result["rollback_snapshot_id"]).commit()
-        expect(100 <= sum(ids(table).values()) <= 110, "되돌린 표는 savepoint까지의 행만 있음")
         code, again = check(*base, "--skip-kafka")
-        expect((code, again["verdict"]) == (0, "safe"), again)
+        if table.startswith("rollback"):
+            expect(sum(ids(table).values()) == 100, "되돌린 표는 100행")
+            expect((code, again["verdict"]) == (0, "safe"), again)
+        else:
+            # 표를 먼저 되돌린 뒤에 물어도 막아야 함
+            expect((code, again["verdict"]) == (1, "unsafe"), again)
     job = sql(f"{table}-again", INSERT.format(table=table), settings(table[-2:], path))
     return result, job
 
@@ -184,8 +202,8 @@ def restarted(job):
 
 
 def main():
-    tables = [f"{way}_{version}" for way in ("naive", "rollback") for version in ("v1", "v2")]
-    pool = ThreadPoolExecutor(4)
+    tables = [f"{way}_{version}" for way in ("naive", "rollback", "waiting") for version in ("v1", "v2")]
+    pool = ThreadPoolExecutor(6)
     load_catalog("lake").create_namespace_if_not_exists("shop")
     # 변수에 담지 않으면 결과가 오기 전에 연결이 정리됨
     admin = AdminClient({"bootstrap.servers": KAFKA})
@@ -195,19 +213,23 @@ def main():
     jobs = dict(zip(tables, pool.map(start, tables), strict=True))
     for table in tables:
         wait(f"{table} 100행", lambda t=table: sum(ids(t).values()) == 100)
-    points = {table: savepoint(jobs[table]) for table in tables if table.startswith("naive")}
-    # 표에 아직 커밋되지 않은 데이터를 품은 savepoint도 확인함
-    produce(101, 110)
-    points |= {table: savepoint(jobs[table]) for table in tables if table.startswith("rollback")}
+    points = {table: savepoint(jobs[table]) for table in tables if not table.startswith("waiting")}
     # 표에 적히는 번호를 savepoint보다 충분히 앞서게 하려고 나눠 씀
-    for table in tables:
-        wait(f"{table} 110행", lambda t=table: sum(ids(t).values()) == 110)
-    for first in range(111, 201, 10):
+    for first in range(101, 201, 10):
         produce(first, first + 9)
+        time.sleep(0.5)
+        for table in set(tables) - points.keys():
+            # 커밋을 기다리는 데이터를 품은 savepoint가 나올 때까지 다시 만듦
+            point = savepoint(jobs[table])
+            if read_waiting_manifests(local(point[0]), [f"s3://lake/shop/{table}"]):
+                points[table] = point
         for table in tables:
             wait(f"{table} {first + 9}행", lambda t=table, n=first + 9: sum(ids(t).values()) == n)
+    expect(points.keys() == set(tables), "커밋을 기다리는 데이터를 품은 savepoint를 만들지 못함")
     list(pool.map(cancel, jobs.values()))
-    outcomes = list(pool.map(lambda t: rewind(t, points[t]), tables))
+    outcomes = dict(zip(tables, pool.map(lambda t: rewind(t, points[t]), tables), strict=True))
+    list(pool.map(lambda t: stuck(t, outcomes.pop(t)[1]), ("waiting_v1", "waiting_v2")))
+    tables = list(outcomes)
     produce(201, 220)
 
     def measure(table, result, job):
@@ -233,7 +255,9 @@ def main():
             "doubled": sum(1 for i in found if found[i] > 1),
         }
 
-    measured = dict(zip(tables, pool.map(lambda t, o: measure(t, *o), tables, outcomes), strict=True))
+    measured = dict(
+        zip(tables, pool.map(lambda t, o: measure(t, *o), tables, outcomes.values()), strict=True)
+    )
     print(json.dumps(measured, ensure_ascii=False, indent=2))
     (WORK / "measured.json").write_text(json.dumps(measured, indent=2))
     for version in ("v1", "v2"):

@@ -7,7 +7,7 @@ Iceberg의 Flink sink는 커밋마다 스냅샷 요약에 checkpoint 번호를 �
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -59,9 +59,14 @@ def diagnose(
     operator_id: str | None = None,
     savepoint_time: datetime | None = None,
     independent_writers: bool = False,
+    waiting: Mapping[int, bool] | None = None,
     kafka_problems: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """`verdict`: safe(그대로 되돌림), rollback_first(표부터 되돌림), unsafe(되돌리면 안 됨), undecidable."""
+    """`verdict`: safe(그대로 되돌림), rollback_first(표부터 되돌림), unsafe(되돌리면 안 됨), undecidable.
+
+    `waiting`은 savepoint가 품은 커밋 대기 manifest의 checkpoint 번호와 파일이 모두 남아 있는지. savepoint를
+    읽지 못했으면 None.
+    """
     commits = history(metadata, branch)
     written = [c for c in commits if CHECKPOINT_ID in c.summary]
     if not written:
@@ -87,6 +92,26 @@ def diagnose(
     doubts = _numbering_doubts(before, after, checkpoint_id, savepoint_time)
     warnings: list[str] = []
     blockers = [f"Kafka: {problem}" for problem in kafka_problems or ()]
+    # 작업을 멈추지 않고 만든 savepoint는 커밋을 일으키지 않음. 그때 대기 중이던 데이터는 다음 checkpoint가
+    # 커밋하면서 임시 manifest를 지우므로, 표까지 되돌리면 다시 시작한 작업이 없는 파일을 찾다가 멈춤
+    kept_id = before[0].checkpoint_id if before else 0
+    if kept_id < checkpoint_id:
+        needed = {number: there for number, there in (waiting or {}).items() if number > kept_id}
+        if waiting is None:
+            doubts.append(
+                f"savepoint 번호 {checkpoint_id}로 쓴 커밋이 없는데 savepoint 파일을 받지 않아, 커밋을 "
+                "기다리던 데이터가 있었는지 알 수 없음. --savepoint로 줌"
+            )
+        elif not all(needed.values()):
+            blockers.append(
+                "savepoint를 만들 때 커밋을 기다리던 데이터가 있었고 그 임시 파일이 이미 지워짐. 다시 시작한 "
+                "작업이 그 파일을 찾다가 시작하지 못함. 작업을 멈추며 만든 savepoint나 다른 savepoint를 씀"
+            )
+        elif not needed:
+            warnings.append(
+                "savepoint 번호로 쓴 커밋이 없고 커밋을 기다리던 파일도 찾지 못해, 그때 새 데이터가 "
+                "없었다고 봄. 상태 압축을 켠 작업이면 찾지 못했을 수 있음"
+            )
     if savepoint_time is None:
         warnings.append("savepoint 시각을 받지 않아 번호만으로 앞뒤를 가림")
     unchecked = ["이 표를 이어 읽는 뒤 단계(증분 조회, 스트리밍 읽기)가 있는지"]
