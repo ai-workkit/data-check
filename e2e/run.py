@@ -139,8 +139,13 @@ def start(table):
 
 def savepoint_time(job, path):
     """Flink가 적은 savepoint 시작 시각."""
-    latest = flink(f"/jobs/{job}/checkpoints")["latest"]["savepoint"]
-    expect(latest["external_path"] == path, latest)
+    # 통계는 몇 초 동안 캐시돼 앞서 만든 savepoint가 나올 수 있음
+    latest = wait(
+        "savepoint 시각",
+        lambda: (
+            (s := flink(f"/jobs/{job}/checkpoints")["latest"]["savepoint"])["external_path"] == path and s
+        ),
+    )
     return datetime.fromtimestamp(latest["trigger_timestamp"] / 1000, UTC).isoformat()
 
 
