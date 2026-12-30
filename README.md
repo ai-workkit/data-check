@@ -91,7 +91,9 @@ Flink 2.1.3과 Iceberg 1.12.0에서 잰 결과. 100행을 쓰고 savepoint를 �
 | `IcebergSink`(`use-v2-sink`) | savepoint만 | 320행 | 320행. 100행 중복 |
 | 둘 다 | 알려 준 스냅샷으로 표를 되돌린 뒤 savepoint | 해당 없음 | 220행 |
 
-- 작업을 멈추지 않고 만든 savepoint는 아직 커밋되지 않은 데이터를 품을 수 있음. 원래 작업이 나중에 그 데이터를 커밋하면서 임시 파일을 지우므로, 표까지 되돌리면 다시 시작한 작업이 그 파일을 찾지 못해 시작하지 못함. `rewind`가 `_metadata`에서 이 경우를 찾아 막음
+- 작업을 멈추지 않고 만든 savepoint는 아직 커밋되지 않은 데이터를 품을 수 있음
+  - `FlinkSink`: 다음 체크포인트가 그 데이터를 함께 커밋하고 임시 파일을 지움. 표까지 되돌리면 다시 시작한 작업이 그 파일을 찾지 못해 시작하지 못함. `rewind`가 `_metadata`에서 이 경우를 찾아 막음
+  - `IcebergSink`: savepoint 번호의 커밋이 표에 따로 남아 되돌릴 수 있음. 220행으로 맞음
 - [apache/iceberg#10892](https://github.com/apache/iceberg/issues/10892)는 이 경우를 데이터 유실로 적음. 위 조건에서는 유실 없이 중복만 나왔음
 - 측정은 CI가 PR마다 다시 돌림([`e2e/run.py`](e2e/run.py))
 

@@ -92,8 +92,9 @@ def diagnose(
     doubts = _numbering_doubts(before, after, checkpoint_id, savepoint_time)
     warnings: list[str] = []
     blockers = [f"Kafka: {problem}" for problem in kafka_problems or ()]
-    # 작업을 멈추지 않고 만든 savepoint는 커밋을 일으키지 않음. 그때 대기 중이던 데이터는 다음 checkpoint가
-    # 커밋하면서 임시 manifest를 지우므로, 표까지 되돌리면 다시 시작한 작업이 없는 파일을 찾다가 멈춤
+    # 작업을 멈추지 않고 만든 savepoint는 커밋을 일으키지 않음. FlinkSink는 그때 대기 중이던 데이터를 다음
+    # checkpoint 번호로 커밋하면서 임시 manifest를 지우므로, 표까지 되돌리면 다시 시작한
+    # 작업이 없는 파일을 찾다가 멈춤
     kept_id = before[0].checkpoint_id if before else 0
     if kept_id < checkpoint_id:
         needed = {number: there for number, there in (waiting or {}).items() if number > kept_id}
