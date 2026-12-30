@@ -176,7 +176,9 @@ def restarted(job):
 def main():
     tables = [f"{way}_{version}" for way in ("naive", "rollback") for version in ("v1", "v2")]
     pool = ThreadPoolExecutor(4)
-    AdminClient({"bootstrap.servers": KAFKA}).create_topics([NewTopic("orders", 1, 1)])["orders"].result(30)
+    # 변수에 담지 않으면 결과가 오기 전에 연결이 정리됨
+    admin = AdminClient({"bootstrap.servers": KAFKA})
+    admin.create_topics([NewTopic("orders", 1, 1)])["orders"].result(30)
     (WORK / "offsets.json").write_text(json.dumps({"orders": {"0": 100}}))
     produce(1, 100)
     jobs = dict(zip(tables, pool.map(start, tables), strict=True))
@@ -220,9 +222,8 @@ def main():
         bad = measured[f"naive_{version}"]
         expect(bad["missing"] or bad["doubled"], bad)
 
-    AdminClient({"bootstrap.servers": KAFKA}).delete_records([TopicPartition("orders", 0, 150)])[
-        TopicPartition("orders", 0)
-    ].result(30)
+    until = TopicPartition("orders", 0, 150)
+    admin.delete_records([until])[until].result(30)
     code, result = check(
         "rewind", "--table", "lake.shop.rollback_v1", "--checkpoint-id", "1000000",
         "--kafka-offsets", str(WORK / "offsets.json"), "--kafka-bootstrap", KAFKA,
