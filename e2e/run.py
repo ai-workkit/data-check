@@ -29,6 +29,7 @@ os.environ |= {
 import duckdb  # noqa: E402
 from confluent_kafka import Producer, TopicPartition  # noqa: E402
 from confluent_kafka.admin import AdminClient, NewTopic  # noqa: E402
+from pyiceberg.catalog import load_catalog  # noqa: E402
 
 from data_check.sources import open_source  # noqa: E402
 
@@ -37,7 +38,6 @@ SETUP = """
 CREATE CATALOG lake WITH ('type'='iceberg', 'catalog-type'='rest', 'uri'='http://catalog:8181',
   'io-impl'='org.apache.iceberg.aws.s3.S3FileIO', 's3.endpoint'='http://s3:9090',
   's3.path-style-access'='true');
-CREATE DATABASE IF NOT EXISTS lake.shop;
 CREATE TEMPORARY TABLE orders (id BIGINT, customer BIGINT, amount DECIMAL(12, 2)) WITH (
   'connector'='kafka', 'topic'='orders', 'properties.bootstrap.servers'='kafka:9092',
   'properties.group.id'='{name}', 'scan.startup.mode'='earliest-offset', 'format'='json'{bounded});
@@ -176,6 +176,7 @@ def restarted(job):
 def main():
     tables = [f"{way}_{version}" for way in ("naive", "rollback") for version in ("v1", "v2")]
     pool = ThreadPoolExecutor(4)
+    load_catalog("lake").create_namespace_if_not_exists("shop")
     # 변수에 담지 않으면 결과가 오기 전에 연결이 정리됨
     admin = AdminClient({"bootstrap.servers": KAFKA})
     admin.create_topics([NewTopic("orders", 1, 1)])["orders"].result(30)
