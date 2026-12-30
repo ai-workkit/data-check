@@ -1,0 +1,331 @@
+"""실제 Flink로 되감기와 표 비교를 확인함. `sh e2e/up.sh` 뒤에 돌림.
+
+표마다 같은 순서를 밟음: 100행 → savepoint → 100행 더 → 작업 중지 → 진단 → savepoint에서 다시 시작.
+`naive` 표는 그대로 다시 시작하고, `rollback` 표는 진단이 알려 준 스냅샷으로 되돌린 뒤 다시 시작함.
+`waiting` 표는 커밋을 기다리는 데이터를 품은 savepoint를 씀. `FlinkSink`는 되돌리면 작업이 시작되지 못함.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from pathlib import Path
+
+HERE = Path(__file__).parent
+WORK = HERE / ".work"
+os.environ |= {
+    "PYICEBERG_CATALOG__LAKE__TYPE": "rest",
+    "PYICEBERG_CATALOG__LAKE__URI": "http://127.0.0.1:8181",
+    "PYICEBERG_CATALOG__LAKE__S3__ENDPOINT": "http://127.0.0.1:9090",
+    "PYICEBERG_CATALOG__LAKE__S3__ACCESS_KEY_ID": "test",
+    "PYICEBERG_CATALOG__LAKE__S3__SECRET_ACCESS_KEY": "test",
+    "PYICEBERG_CATALOG__LAKE__S3__REGION": "us-east-1",
+}
+
+import duckdb  # noqa: E402
+from confluent_kafka import Producer, TopicPartition  # noqa: E402
+from confluent_kafka.admin import AdminClient, NewTopic  # noqa: E402
+from pyiceberg.catalog import load_catalog  # noqa: E402
+
+from data_check.flink import read_waiting_manifests  # noqa: E402
+from data_check.sources import open_source  # noqa: E402
+
+KAFKA = "127.0.0.1:19092"
+SETUP = """
+CREATE CATALOG lake WITH ('type'='iceberg', 'catalog-type'='rest', 'uri'='http://catalog:8181',
+  'io-impl'='org.apache.iceberg.aws.s3.S3FileIO', 's3.endpoint'='http://s3:9090',
+  's3.path-style-access'='true');
+CREATE TEMPORARY TABLE orders (id BIGINT, customer BIGINT, amount DECIMAL(12, 2)) WITH (
+  'connector'='kafka', 'topic'='orders', 'properties.bootstrap.servers'='kafka:9092',
+  'properties.group.id'='{name}', 'scan.startup.mode'='earliest-offset', 'format'='json'{bounded});
+"""
+
+
+def wait(what, condition, seconds=120):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if value := condition():
+            return value
+        time.sleep(1)
+    raise SystemExit(f"{seconds}초 안에 끝나지 않음: {what}")
+
+
+def flink(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(
+        f"http://127.0.0.1:8081{path}", data, {"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def sql(name, statements, settings="", bounded=""):
+    """SQL을 제출하고 마지막 작업의 번호를 냄."""
+    file = WORK / "sql" / f"{name}.sql"
+    file.write_text(settings + SETUP.format(name=name, bounded=bounded) + statements)
+    done = subprocess.run(
+        ["docker", "compose", "exec", "-T", "jobmanager", "bin/sql-client.sh", "-f", f"/sql/{file.name}"],
+        cwd=HERE, capture_output=True, text=True, timeout=180,
+    )  # fmt: skip
+    jobs = re.findall(r"Job ID: ([0-9a-f]{32})", done.stdout)
+    if done.returncode or "[ERROR]" in done.stdout or not jobs:
+        raise SystemExit(f"{name} 제출 실패\n{done.stdout[-3000:]}\n{done.stderr[-2000:]}")
+    return jobs[-1]
+
+
+def ids(table):
+    """표의 id별 행 수."""
+    connection = duckdb.connect()
+    try:
+        source = open_source(connection, f"iceberg:lake.shop.{table}", "t")
+        return Counter(row[0] for row in connection.execute(f"SELECT id FROM {source.relation}").fetchall())
+    except Exception as error:
+        if "스냅샷이 없음" in str(error):
+            return Counter()
+        raise
+
+
+def check(*arguments):
+    file = WORK / f"result-{time.monotonic_ns()}.json"
+    done = subprocess.run(
+        [sys.executable, "-m", "data_check.cli", *arguments, "--json", str(file)],
+        capture_output=True, text=True,
+    )  # fmt: skip
+    return done.returncode, json.loads(file.read_text())
+
+
+def produce(first, last):
+    producer = Producer({"bootstrap.servers": KAFKA})
+    for i in range(first, last + 1):
+        value = {"id": i, "customer": i % 10, "amount": round(i * 1.37, 2)}
+        producer.produce("orders", json.dumps(value).encode(), partition=0)
+    if producer.flush(30):
+        raise SystemExit("Kafka에 다 쓰지 못함")
+
+
+def numbers(table):
+    from data_check.rewind import history
+    from data_check.sources import load_iceberg
+
+    commits = history(load_iceberg(f"lake.shop.{table}").metadata, "main")
+    return [int(n) for c in commits if (n := c.summary.get("flink.max-committed-checkpoint-id"))]
+
+
+def expect(condition, message):
+    if not condition:
+        raise SystemExit(f"기대와 다름: {message}")
+
+
+INSERT = "INSERT INTO lake.shop.{table} SELECT id, customer, amount FROM orders;"
+
+
+def settings(version, savepoint=None):
+    text = f"SET 'table.exec.iceberg.use-v2-sink'='{str(version == 'v2').lower()}';\n"
+    if savepoint:
+        text += f"SET 'execution.state-recovery.path'='{savepoint}';\n"
+    return text
+
+
+def start(table):
+    create = f"CREATE TABLE lake.shop.{table} (id BIGINT, customer BIGINT, amount DECIMAL(12, 2));\n"
+    return sql(table, create + INSERT.format(table=table), settings(table[-2:]))
+
+
+def savepoint_time(job, path):
+    """Flink가 적은 savepoint 시작 시각."""
+    # 통계는 몇 초 동안 캐시돼 앞서 만든 savepoint가 나올 수 있음
+    latest = wait(
+        "savepoint 시각",
+        lambda: (
+            (s := flink(f"/jobs/{job}/checkpoints")["latest"]["savepoint"])["external_path"] == path and s
+        ),
+    )
+    return datetime.fromtimestamp(latest["trigger_timestamp"] / 1000, UTC).isoformat()
+
+
+def savepoint(job):
+    trigger = flink(f"/jobs/{job}/savepoints", {"cancel-job": False})["request-id"]
+    result = wait(
+        "savepoint",
+        lambda: (s := flink(f"/jobs/{job}/savepoints/{trigger}"))["status"]["id"] == "COMPLETED" and s,
+    )
+    path = result["operation"]["location"]
+    return path, savepoint_time(job, path)
+
+
+def cancel(job):
+    urllib.request.urlopen(
+        urllib.request.Request(f"http://127.0.0.1:8081/jobs/{job}", method="PATCH"), timeout=30
+    )
+    wait("작업 중지", lambda: flink(f"/jobs/{job}")["state"] == "CANCELED")
+
+
+def local(path):
+    return str(WORK / "state" / path.removeprefix("file:/").lstrip("/").removeprefix("state/"))
+
+
+def stuck(table, job):
+    """커밋을 기다리던 파일이 지워진 savepoint로는 작업이 시작되지 못함을 확인함."""
+    wait(f"{table} 실패", lambda: "NotFoundException" in json.dumps(flink(f"/jobs/{job}/exceptions")))
+    expect(restarted(job) == 0, f"{table}이 시작됨")
+    cancel(job)
+
+
+def rewind(table, point):
+    path, taken = point
+    base = ["rewind", "--table", f"lake.shop.{table}", "--savepoint", local(path), "--savepoint-time", taken]
+    code, result = check(*base, "--kafka-offsets", str(WORK / "offsets.json"), "--kafka-bootstrap", KAFKA)
+    # IcebergSink는 savepoint가 품은 데이터를 savepoint 번호의 커밋으로 따로 남겨 되돌릴 수 있음
+    expected = "unsafe" if table == "waiting_v1" else "rollback_first"
+    expect((code, result["verdict"]) == (1, expected), result)
+    if expected == "unsafe":
+        expect("임시 파일이 이미 지워짐" in result["blockers"][0], result)
+    if not table.startswith("naive"):
+        from data_check.sources import load_iceberg
+
+        opened = load_iceberg(f"lake.shop.{table}")
+        opened.manage_snapshots().rollback_to_snapshot(result["rollback_snapshot_id"]).commit()
+        code, again = check(*base, "--skip-kafka")
+        if expected == "rollback_first":
+            if table.startswith("rollback"):
+                expect(sum(ids(table).values()) == 100, "되돌린 표는 100행")
+            else:
+                expect(result["kept_checkpoint_id"] == result["savepoint_checkpoint_id"], result)
+            expect((code, again["verdict"]) == (0, "safe"), again)
+        else:
+            # 표를 먼저 되돌린 뒤에 물어도 막아야 함
+            expect((code, again["verdict"]) == (1, "unsafe"), again)
+    job = sql(f"{table}-again", INSERT.format(table=table), settings(table[-2:], path))
+    return result, job
+
+
+def restarted(job):
+    counts = flink(f"/jobs/{job}/checkpoints")
+    latest = counts["latest"]["completed"]
+    return latest["id"] if latest else 0
+
+
+def main():
+    tables = [f"{way}_{version}" for way in ("naive", "rollback", "waiting") for version in ("v1", "v2")]
+    pool = ThreadPoolExecutor(6)
+    load_catalog("lake").create_namespace_if_not_exists("shop")
+    # 변수에 담지 않으면 결과가 오기 전에 연결이 정리됨
+    admin = AdminClient({"bootstrap.servers": KAFKA})
+    admin.create_topics([NewTopic("orders", 1, 1)])["orders"].result(30)
+    (WORK / "offsets.json").write_text(json.dumps({"orders": {"0": 100}}))
+    produce(1, 100)
+    jobs = dict(zip(tables, pool.map(start, tables), strict=True))
+    for table in tables:
+        wait(f"{table} 100행", lambda t=table: sum(ids(t).values()) == 100)
+    points = {table: savepoint(jobs[table]) for table in tables if not table.startswith("waiting")}
+    # 표에 적히는 번호를 savepoint보다 충분히 앞서게 하려고 나눠 씀
+    for first in range(101, 201, 10):
+        produce(first, first + 9)
+        time.sleep(0.5)
+        for table in set(tables) - points.keys():
+            # 커밋을 기다리는 데이터를 품은 savepoint가 나올 때까지 다시 만듦
+            point = savepoint(jobs[table])
+            if read_waiting_manifests(local(point[0]), [f"s3://lake/shop/{table}"]):
+                points[table] = point
+        for table in tables:
+            wait(f"{table} {first + 9}행", lambda t=table, n=first + 9: sum(ids(t).values()) == n)
+    expect(points.keys() == set(tables), "커밋을 기다리는 데이터를 품은 savepoint를 만들지 못함")
+    list(pool.map(cancel, jobs.values()))
+    outcomes = dict(zip(tables, pool.map(lambda t: rewind(t, points[t]), tables), strict=True))
+    stuck("waiting_v1", outcomes.pop("waiting_v1")[1])
+    tables = list(outcomes)
+    produce(201, 220)
+
+    def measure(table, result, job):
+        """표에 적힌 마지막 번호를 넘기기 전(멈춤 구간)과 넘긴 뒤의 행 수를 잼."""
+        last = result["latest_committed_checkpoint_id"]
+        before = []
+        wait(f"{table} 다시 시작", lambda: restarted(job) > 0)
+        while restarted(job) <= last + 3:
+            rows = sum(ids(table).values())
+            # 행을 센 뒤에도 번호를 넘기지 않았을 때만 멈춤 구간의 값으로 침
+            if restarted(job) < last:
+                before.append(rows)
+            time.sleep(1)
+        time.sleep(3)
+        found = ids(table)
+        cancel(job)
+        return {
+            "savepoint": result["savepoint_checkpoint_id"],
+            "last_committed": last,
+            "rows_before_passing_last": before[-1] if before else None,
+            "rows": sum(found.values()),
+            "missing": [i for i in range(1, 221) if not found[i]],
+            "doubled": sum(1 for i in found if found[i] > 1),
+        }
+
+    measured = dict(
+        zip(tables, pool.map(lambda t, o: measure(t, *o), tables, outcomes.values()), strict=True)
+    )
+    print(json.dumps(measured, ensure_ascii=False, indent=2))
+    (WORK / "measured.json").write_text(json.dumps(measured, indent=2))
+    for table in ("rollback_v1", "rollback_v2", "waiting_v2"):
+        good = measured[table]
+        expect(good["rows"] == 220 and not good["missing"] and not good["doubled"], good)
+    for version in ("v1", "v2"):
+        bad = measured[f"naive_{version}"]
+        expect((bad["rows"], bad["doubled"], bad["missing"]) == (320, 100, []), bad)
+    # FlinkSink는 지난 번호를 넘길 때까지 커밋을 미루고, IcebergSink는 바로 한 번 더 씀
+    expect(measured["naive_v1"]["rows_before_passing_last"] == 200, measured["naive_v1"])
+    expect(measured["naive_v2"]["rows_before_passing_last"] == 320, measured["naive_v2"])
+
+    until = TopicPartition("orders", 0, 150)
+    admin.delete_records([until])[until].result(30)
+    code, result = check(
+        "rewind", "--table", "lake.shop.rollback_v1", "--checkpoint-id", "1000000",
+        "--savepoint-time", datetime.now(UTC).isoformat(),
+        "--kafka-offsets", str(WORK / "offsets.json"), "--kafka-bootstrap", KAFKA,
+    )  # fmt: skip
+    expect((code, result["verdict"]) == (1, "unsafe") and "100부터 149까지" in result["blockers"][0], result)
+    replay()
+
+
+def replay():
+    """같은 Kafka 구간을 예전 코드와 바꾼 코드로 흘려 표를 비교함. 갱신이 있는 표(equality delete)를 씀."""
+    total = "SELECT customer, SUM({}) AS amount, COUNT(*) AS n FROM orders GROUP BY customer;"
+    queries = {
+        "old": total.format("amount"),
+        "same": total.format("amount * 1.00"),
+        "broken": total.format("CAST(amount AS INT)"),
+    }
+    # 두 실행이 같은 구간을 읽게 끝을 고정함
+    bounded = (
+        ", 'scan.bounded.mode'='specific-offsets', 'scan.bounded.specific-offsets'='partition:0,offset:220'"
+    )
+
+    def run(name):
+        create = (
+            f"CREATE TABLE lake.shop.total_{name} (customer BIGINT, amount DECIMAL(38, 2), n BIGINT, "
+            "PRIMARY KEY (customer) NOT ENFORCED) "
+            "WITH ('format-version'='2', 'write.upsert.enabled'='true');\n"
+        )
+        select = (
+            queries[name]
+            .replace("SELECT customer, ", "SELECT customer, CAST(", 1)
+            .replace(" AS amount", " AS DECIMAL(38, 2)) AS amount", 1)
+        )
+        job = sql(f"total_{name}", create + f"INSERT INTO lake.shop.total_{name} {select}", bounded=bounded)
+        wait(f"total_{name}", lambda: flink(f"/jobs/{job}")["state"] == "FINISHED")
+
+    list(ThreadPoolExecutor(3).map(run, queries))
+    left = ["compare", "--left", "iceberg:lake.shop.total_old", "--key", "customer", "--right"]
+    code, result = check(*left, "iceberg:lake.shop.total_same")
+    expect((code, result["left"]["rows"]) == (0, 10), result)
+    code, result = check(*left, "iceberg:lake.shop.total_broken")
+    expect(code == 1 and list(result["changed_columns"]) == ["amount"], result)
+    print("같은 구간 비교: 같은 계산은 통과, 바뀐 계산은 amount에서 실패")
+
+
+if __name__ == "__main__":
+    main()
