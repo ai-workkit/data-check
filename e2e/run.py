@@ -194,33 +194,40 @@ def main():
     outcomes = list(pool.map(lambda t: rewind(t, points[t]), tables))
     produce(201, 220)
 
-    measured = {}
-    for table, (result, job) in zip(tables, outcomes, strict=True):
+    def measure(table, result, job):
+        """표에 적힌 마지막 번호를 넘기기 전(멈춤 구간)과 넘긴 뒤의 행 수를 잼."""
         last = result["latest_committed_checkpoint_id"]
-        # 표에 적힌 번호를 넘기기 전과 넘긴 뒤를 따로 잼
-        wait(f"{table} 다시 시작", lambda j=job: restarted(j) > 0)
-        samples = []
-        while (now := restarted(job)) <= last + 3:
-            samples.append((now, sum(ids(table).values())))
+        before = []
+        wait(f"{table} 다시 시작", lambda: restarted(job) > 0)
+        while restarted(job) <= last + 3:
+            rows = sum(ids(table).values())
+            # 행을 센 뒤에도 번호를 넘기지 않았을 때만 멈춤 구간의 값으로 침
+            if restarted(job) < last:
+                before.append(rows)
             time.sleep(1)
         time.sleep(3)
         found = ids(table)
-        measured[table] = {
+        cancel(job)
+        return {
             "savepoint": result["savepoint_checkpoint_id"],
             "last_committed": last,
-            "rows_before_passing_last": [s for s in samples if s[0] <= last][-1:],
+            "rows_before_passing_last": before[-1] if before else None,
             "rows": sum(found.values()),
             "missing": [i for i in range(1, 221) if not found[i]],
             "doubled": sum(1 for i in found if found[i] > 1),
         }
-        cancel(job)
+
+    measured = dict(zip(tables, pool.map(lambda t, o: measure(t, *o), tables, outcomes), strict=True))
     print(json.dumps(measured, ensure_ascii=False, indent=2))
     (WORK / "measured.json").write_text(json.dumps(measured, indent=2))
     for version in ("v1", "v2"):
         good = measured[f"rollback_{version}"]
         expect(good["rows"] == 220 and not good["missing"] and not good["doubled"], good)
         bad = measured[f"naive_{version}"]
-        expect(bad["missing"] or bad["doubled"], bad)
+        expect((bad["rows"], bad["doubled"], bad["missing"]) == (320, 100, []), bad)
+    # FlinkSink는 지난 번호를 넘길 때까지 커밋을 미루고, IcebergSink는 바로 한 번 더 씀
+    expect(measured["naive_v1"]["rows_before_passing_last"] == 200, measured["naive_v1"])
+    expect(measured["naive_v2"]["rows_before_passing_last"] == 320, measured["naive_v2"])
 
     until = TopicPartition("orders", 0, 150)
     admin.delete_records([until])[until].result(30)

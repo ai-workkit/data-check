@@ -1,8 +1,8 @@
 """Flink 작업을 과거 savepoint로 되돌려도 되는지 진단함. 표를 바꾸지 않음.
 
-Iceberg의 Flink sink는 커밋마다 스냅샷 요약에 checkpoint 번호를 적음. 표에 savepoint보다
-뒤 번호가 남은 채로 되돌리면 sink 구현에 따라 새 데이터가 조용히 버려지거나(apache/iceberg#10892)
-이미 든 데이터가 한 번 더 들어감.
+Iceberg의 Flink sink는 커밋마다 스냅샷 요약에 checkpoint 번호를 적음. 표에 savepoint보다 뒤 번호가 남은 채로
+되돌리면 이미 든 데이터가 한 번 더 들어감. FlinkSink는 지난 번호를 넘길 때까지 커밋을 미루기까지 해서 한동안
+표가 멈춘 것처럼 보임. e2e/run.py가 Iceberg 1.12.0에서 잰 결과이고 관련 이슈는 apache/iceberg#10892.
 """
 
 from __future__ import annotations
