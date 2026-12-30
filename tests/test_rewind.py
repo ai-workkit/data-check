@@ -231,3 +231,51 @@ def test_deleted_waiting_manifests_block_the_rewind(table, tmp_path):
         stream.write(b"x")
     assert main(base) == 1
     assert json.loads((tmp_path / "r.json").read_text())["verdict"] == "rollback_first"
+
+
+@pytest.mark.parametrize(
+    ("manifest", "verdict"),
+    [
+        # savepoint를 만들 때 9번은 커밋 전이었고 그 뒤에 들어감
+        ("job-sink_a-00000-0-9-00001.avro", "rollback_first"),
+        # 다른 작업, 다른 operator, 다른 번호의 파일은 근거가 아님
+        ("other-sink_a-00000-0-9-00001.avro", "undecidable"),
+        ("job-sink_b-00000-0-9-00001.avro", "undecidable"),
+        ("job-sink_a-00000-0-8-00001.avro", "undecidable"),
+        (None, "undecidable"),
+    ],
+)
+def test_a_commit_the_savepoint_was_still_waiting_for_is_not_a_restart(table, tmp_path, manifest, verdict):
+    flink(table, 8, "sink_a")
+    now = moment()
+    late = flink(table, 9, "sink_a")
+    flink(table, 11, "sink_a")
+    state = f"p{table.metadata.location}/metadata/{manifest}\x00".encode() if manifest else b""
+    (tmp_path / "_metadata").write_bytes(metadata(checkpoint=10) + state)
+    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--savepoint", str(tmp_path)]
+    main([*base, "--savepoint-time", now.isoformat(), "--json", str(tmp_path / "r.json")])
+    result = json.loads((tmp_path / "r.json").read_text())
+    assert result["verdict"] == verdict
+    if verdict == "rollback_first":
+        assert (result["rollback_snapshot_id"], result["doubts"]) == (late, [])
+
+
+def test_a_restart_is_not_hidden_by_one_waiting_manifest(table, tmp_path):
+    flink(table, 500, "sink_a")
+    old = table.current_snapshot().snapshot_id
+    now = moment()
+    for number in (8, 9):
+        flink(table, number, "sink_a")
+    table.maintenance.expire_snapshots().by_id(old).commit()
+    state = f"p{table.metadata.location}/metadata/job-sink_a-00000-0-9-00001.avro\x00".encode()
+    (tmp_path / "_metadata").write_bytes(metadata(checkpoint=10) + state)
+    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--savepoint", str(tmp_path)]
+    assert main([*base, "--savepoint-time", now.isoformat()]) == 2
+
+
+def test_a_later_number_committed_before_the_savepoint_is_not_safe(table):
+    flink(table, 10, "sink_a")
+    flink(table, 11, "sink_a")
+    now = moment()
+    result = diagnose(table.metadata, "lake.shop.orders", 10, savepoint_time=now)
+    assert result["verdict"] == "undecidable" and "어긋나는" in result["doubts"][0]

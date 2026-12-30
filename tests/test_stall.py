@@ -256,6 +256,17 @@ def test_one_failure_is_not_yet_a_stall(table):
     assert check(table, old)[1] == "checkpoint_not_completing"
 
 
+@pytest.mark.parametrize(
+    ("pause", "age_minutes", "verdict"),
+    [(240_000, 13, "committing"), (240_000, 15, "stalled"), (None, 11, "stalled")],
+)
+def test_a_long_pause_between_checkpoints_is_not_a_stall(table, pause, age_minutes, verdict):
+    commit(table, 100)
+    job = running(table, 100, interval_ms=60_000, timeout_ms=600_000, min_pause_ms=pause)
+    job = replace(job, latest_ms=job.now_ms - age_minutes * 60_000, started_ms=job.now_ms - HOUR)
+    assert check(table, job)[0] == verdict
+
+
 def test_recent_failures_are_never_reported_as_committing(table):
     commit(table, 100)
     job = running(table, 100)
@@ -422,7 +433,7 @@ def test_rest_reading(rest, tmp_path):
     (tmp_path / "h.json").write_text('{"Authorization": "Bearer t"}')
     job = read_job(url, headers=tmp_path / "h.json")
     assert (job.job_id, job.latest_id, job.restored_id, job.failed, job.interval_ms) == (JOB, 9, 7, 1, 2000)
-    assert job.min_pause_ms == 0
+    assert job.min_pause_ms is None
     assert job.errors == ((3000, "a", "one\ntwo"),)
     assert "IcebergFilesCommitter" in job.operators
     assert set(seen) == {"Bearer t"}

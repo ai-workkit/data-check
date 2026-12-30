@@ -49,6 +49,12 @@ def read_waiting_manifests(path: str, folders: Iterable[str]) -> dict[str, int]:
     return found
 
 
+def manifest_writer(manifest: str) -> tuple[str, str]:
+    """manifest 파일 이름 앞의 Flink job id와 operator id."""
+    job_id, _, operator_id = manifest.rsplit("/", 1)[-1].rsplit("-", 4)[0].partition("-")
+    return job_id, operator_id
+
+
 def read_checkpoint_id(path: str) -> int:
     """`_metadata` 파일이나 그 파일이 든 폴더에서 checkpoint 번호를 읽음."""
     if "://" in path and not path.startswith("file://"):
@@ -91,8 +97,8 @@ class Job:
     failed: int
     # (시각, 예외 이름, stack trace). stack trace는 판정에만 쓰고 결과에 내보내지 않음
     errors: tuple[tuple[int, str, str], ...]
-    # checkpoint 사이에 두는 최소 시간
-    min_pause_ms: int = 0
+    # checkpoint 사이에 두는 최소 시간. REST에서 읽지 못하면 None
+    min_pause_ms: int | None = None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -194,7 +200,7 @@ def read_job(url: str, job_id: str | None = None, headers: Path | None = None) -
             restored_ms=int(restored["restore_timestamp"]) if restored else None,
             failed=int(((stats or {}).get("counts") or {}).get("failed", 0)),
             errors=tuple(errors),
-            min_pause_ms=int(config.get("min_pause", 0)) if config else 0,
+            min_pause_ms=int(config["min_pause"]) if config and "min_pause" in config else None,
         )
     except (KeyError, TypeError, AttributeError, ValueError) as error:
         # 오류 글에는 응답의 값이 섞일 수 있어 종류만 남김

@@ -337,9 +337,14 @@ def _not_progressing(found: _Finding, job: Job, interval_ms: int) -> bool:
     errors = [e for e in job.errors if e[0] > succeeded]
     restored = job.restored_ms if job.restored_ms and job.restored_ms > succeeded else None
     age = job.now_ms - succeeded
-    limit = max(3 * max(interval_ms, job.min_pause_ms), job.timeout_ms)
+    pause = job.min_pause_ms or 0
+    # 정상이어도 다음 checkpoint는 간격이나 pause만큼 기다렸다 시작해 timeout까지 걸릴 수 있음
+    if job.min_pause_ms is None:
+        limit = max(3 * interval_ms, job.timeout_ms)
+    else:
+        limit = max(3 * interval_ms, max(interval_ms, pause) + job.timeout_ms)
     since = f"마지막으로 성공한 checkpoint({_iso(job.latest_ms)})" if job.latest_ms else "작업을 시작한"
-    if len(errors) >= 2 and age > 2 * max(interval_ms, job.min_pause_ms):
+    if len(errors) >= 2 and age > 2 * max(interval_ms, pause):
         last = max(errors)
         found.verdict, found.cause = "stalled", "restart_loop"
         found.reasons.append(

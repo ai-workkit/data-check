@@ -36,7 +36,7 @@ from confluent_kafka import Producer, TopicPartition  # noqa: E402
 from confluent_kafka.admin import AdminClient, NewTopic  # noqa: E402
 from pyiceberg.catalog import load_catalog  # noqa: E402
 
-from data_check.flink import read_checkpoint_id, read_waiting_manifests  # noqa: E402
+from data_check.flink import manifest_writer, read_checkpoint_id, read_waiting_manifests  # noqa: E402
 from data_check.sources import open_source  # noqa: E402
 
 KAFKA = "127.0.0.1:19092"
@@ -119,6 +119,19 @@ def numbers(table):
 
     commits = history(load_iceberg(f"lake.shop.{table}").metadata, "main")
     return [int(n) for c in commits if (n := c.summary.get("flink.max-committed-checkpoint-id"))]
+
+
+def recorded_writers(table):
+    """표의 커밋에 적힌 (job id, operator id)."""
+    from data_check.rewind import history
+    from data_check.sources import load_iceberg
+
+    commits = history(load_iceberg(f"lake.shop.{table}").metadata, "main")
+    return {
+        (c.summary["flink.job-id"], c.summary["flink.operator-id"])
+        for c in commits
+        if "flink.job-id" in c.summary
+    }
 
 
 def expect(condition, message):
@@ -228,6 +241,7 @@ def main():
     for table in tables:
         wait(f"{table} 100행", lambda t=table: sum(ids(t).values()) == 100)
     points = {table: savepoint(jobs[table]) for table in tables if not table.startswith("waiting")}
+    held = {}
     # 표에 적히는 번호를 savepoint보다 충분히 앞서게 하려고 나눠 씀
     for first in range(101, 201, 10):
         produce(first, first + 9)
@@ -235,11 +249,18 @@ def main():
         for table in set(tables) - points.keys():
             # 커밋을 기다리는 데이터를 품은 savepoint가 나올 때까지 다시 만듦
             point = savepoint(jobs[table])
-            if read_waiting_manifests(local(point[0]), [f"s3://lake/shop/{table}"]):
+            # 앞 번호의 manifest만 품은 savepoint는 그 커밋이 진행 중이던 것이라 이 시나리오가 아님.
+            # 제 번호의 데이터를 품어야 다음 checkpoint가 커밋함
+            found = read_waiting_manifests(local(point[0]), [f"s3://lake/shop/{table}"])
+            if read_checkpoint_id(local(point[0])) in found.values():
                 points[table] = point
+                held[table] = {manifest_writer(path) for path in found}
         for table in tables:
             wait(f"{table} {first + 9}행", lambda t=table, n=first + 9: sum(ids(t).values()) == n)
     expect(points.keys() == set(tables), "커밋을 기다리는 데이터를 품은 savepoint를 만들지 못함")
+    # rewind는 manifest 파일 이름의 job id와 operator id로 늦은 커밋을 가림. 실제 표의 기록과 같아야 함
+    for table, writers in held.items():
+        expect(writers == recorded_writers(table), f"{table}: {writers} != {recorded_writers(table)}")
     list(pool.map(cancel, jobs.values()))
     outcomes = dict(zip(tables, pool.map(lambda t: rewind(t, points[t]), tables), strict=True))
     stuck("waiting_v1", outcomes.pop("waiting_v1")[1])

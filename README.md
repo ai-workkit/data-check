@@ -39,6 +39,7 @@ data-check rewind \
 
 - `offsets.json`은 savepoint에 적힌 위치: `{"orders": {"0": 1200, "1": 1187}}`. Flink의 [State Processor API](https://nightlies.apache.org/flink/flink-docs-stable/docs/libs/state_processor_api/)로 뽑음
 - `--savepoint-time`은 savepoint를 시작한 시각. 작업을 상태 없이 새로 시작하면 체크포인트 번호가 1부터 다시 시작돼 번호만으로는 앞뒤를 틀릴 수 있음. 표에 savepoint 번호로 쓴 커밋이 없으면 꼭 필요함
+- 앞 번호의 커밋은 savepoint 시작보다 늦게 표에 들어갈 수 있음. savepoint가 그 번호의 manifest를 커밋 대기로 품었으면 되감기 전의 데이터로 봄. 품지 않았으면 가릴 근거가 없어 판정 불가(savepoint를 시작할 때 커밋이 이미 진행 중이었던 경우, `--checkpoint-id`만 준 경우)
 - 인증이 필요한 Kafka는 librdkafka 설정을 JSON 파일에 적어 `--kafka-config`로 줌
 - Kafka를 확인하지 않으려면 `--skip-kafka`를 적음. 확인하지 않았다는 사실이 결과에 남음
 - savepoint가 S3에 있으면 `_metadata` 파일만 내려받거나 `--checkpoint-id`로 번호를 적음
@@ -95,7 +96,7 @@ data-check stall \
 | 커미터가 실패를 되풀이함 | 마지막 커밋 뒤 예외 기록의 stack trace에 Iceberg 커미터가 두 번 이상(작업이 다시 시작하는 중이면 한 번) | 카탈로그, 저장소, 표 설정 확인 |
 | checkpoint를 켜지 않음 | REST의 checkpoint 간격이 꺼짐 값(`Long.MAX_VALUE`)이거나 설정이 없음 | 간격을 주고 다시 시작 |
 | 작업이 실패와 재시작을 되풀이함 | 마지막 성공 checkpoint 뒤 예외 기록이 두 번 이상이고, 마지막 성공이 간격의 2배보다 오래됨 | 예외 기록의 까닭을 고침 |
-| checkpoint가 끝나지 않음 | 간격의 3배와 timeout 중 긴 시간 동안 끝난 checkpoint가 없음 | checkpoint 실패 까닭 확인 |
+| checkpoint가 끝나지 않음 | 「간격의 3배」와 「간격과 최소 pause 중 긴 것 + timeout」 중 긴 시간 동안 끝난 checkpoint가 없음(pause를 읽지 못하면 간격의 3배와 timeout 중 긴 시간) | checkpoint 실패 까닭 확인 |
 
 번호가 뒤처졌을 때(Flink 2.1.3과 Iceberg 1.12.0에서 잰 결과)
 
@@ -112,6 +113,7 @@ data-check stall \
 - 같은 operator id로 같은 표에 쓰는 작업이 둘이면 다른 작업의 번호를 원인으로 붙일 수 있음
 - 표 속성의 빈 커밋 간격을 작업이 뜬 뒤에 바꿨으면 작업이 쓰는 값과 어긋남
 - 커밋이 두 번 넘게 실패한 뒤 회복한 작업은 다음 커밋(입력이 없으면 최대 checkpoint 10개 뒤)이 생기기 전까지 「커밋이 막힘」으로 나옴. 잠시 뒤 다시 돌려 확인
+- 두 번 실패한 뒤 막 회복한 작업은 다음 checkpoint가 성공하기 전까지 `restart_loop`로 나올 수 있음
 - 조건에 걸려 모두 버려지는 입력, watermark가 멈춘 window, 읽지 않는 source는 서로 가리지 못해 판정 불가
 - window가 checkpoint 간격보다 길어 입력이 쌓이는 동안에도 판정 불가
 - 표 여러 개에 쓰는 작업에서는 다른 표의 커미터 예외를 이 표의 것으로 볼 수 있음
