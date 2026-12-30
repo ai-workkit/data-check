@@ -68,12 +68,13 @@ def flink(path, body=None):
         return json.load(response)
 
 
-def sql(name, statements, settings="", bounded="", topic="orders"):
+def sql(name, statements, settings="", bounded="", topic="orders", conf="/opt/flink/conf"):
     """SQL을 제출하고 마지막 작업의 번호를 냄."""
     file = WORK / "sql" / f"{name}.sql"
     file.write_text(settings + SETUP.format(name=name, bounded=bounded, topic=topic) + statements)
     done = subprocess.run(
-        ["docker", "compose", "exec", "-T", "jobmanager", "bin/sql-client.sh", "-f", f"/sql/{file.name}"],
+        ["docker", "compose", "exec", "-T", "-e", f"FLINK_CONF_DIR={conf}", "jobmanager",
+         "bin/sql-client.sh", "-f", f"/sql/{file.name}"],
         cwd=HERE, capture_output=True, text=True, timeout=180,
     )  # fmt: skip
     jobs = re.findall(r"Job ID: ([0-9a-f]{32})", done.stdout)
@@ -328,14 +329,24 @@ def outcome(table, job):
     return code, result["verdict"], result.get("cause")
 
 
-def submit(table, settings_text, create=True, where="", properties=""):
+def conf_without_checkpoints():
+    """checkpoint 간격이 빠진 Flink 설정 폴더. 0은 SET으로 줄 수 없어 제출하는 쪽의 설정에서 뺌."""
+    target = "/tmp/no-checkpoint-conf"
+    script = f"cp -r /opt/flink/conf {target} && sed -i '/interval: *2s/d' {target}/config.yaml"
+    subprocess.run(
+        ["docker", "compose", "exec", "-T", "jobmanager", "sh", "-c", script], cwd=HERE, check=True
+    )
+    return target
+
+
+def submit(table, settings_text, create=True, where="", properties="", **options):
     statements = ""
     if create:
         statements = f"CREATE TABLE lake.shop.{table} (id BIGINT, customer BIGINT, amount DECIMAL(12, 2))"
         statements += f" WITH ({properties});\n" if properties else ";\n"
     statements += INSERT.format(table=table).replace(";", f" {where};")
     name = table if create else f"{table}-again"
-    return sql(name, statements, settings_text, topic=STALL_TOPIC)
+    return sql(name, statements, settings_text, topic=STALL_TOPIC, **options)
 
 
 def cluster_up():
@@ -358,7 +369,7 @@ def stall(admin):
         "reused_v2": {"settings_text": settings("v2") + fixed},
         # 첫 커밋부터 실패하게 숫자가 아닌 표 속성을 줌
         "failing": {"settings_text": settings("v1"), "properties": "'write.manifest.target-size-bytes'='x'"},
-        "disabled": {"settings_text": settings("v1") + "SET 'execution.checkpointing.interval'='0 ms';\n"},
+        "disabled": {"settings_text": settings("v1"), "conf": conf_without_checkpoints()},
         "expiring": {
             "settings_text": settings("v1")
             + "SET 'execution.checkpointing.timeout'='1 ms';\n"
