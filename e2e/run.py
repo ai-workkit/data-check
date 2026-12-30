@@ -301,25 +301,25 @@ STALL_TOPIC = "stall_in"
 PRINTED = set()
 
 
-def commits(table):
+def commits(table, branch="main"):
     """표에 남은 Flink 커밋의 (checkpoint 번호, 데이터 파일 수). 새것부터."""
     from data_check.rewind import history
     from data_check.sources import load_iceberg
 
     metadata = load_iceberg(f"lake.shop.{table}").metadata
-    if not metadata.snapshots:
+    if branch not in metadata.refs:
         return []
     return [
         (int(c.summary["flink.max-committed-checkpoint-id"]), int(c.summary.get("added-data-files", 0)))
-        for c in history(metadata, "main")
+        for c in history(metadata, branch)
         if "flink.max-committed-checkpoint-id" in c.summary
     ]
 
 
-def diagnose(table, job):
+def diagnose(table, job, *extra):
     code, result = check(
         "stall", "--table", f"lake.shop.{table}", "--flink-url", "http://127.0.0.1:8081", "--job-id", job,
-        "--kafka-topic", STALL_TOPIC, "--kafka-bootstrap", KAFKA,
+        "--kafka-topic", STALL_TOPIC, "--kafka-bootstrap", KAFKA, *extra,
     )  # fmt: skip
     line = json.dumps({table: [code, result]}, ensure_ascii=False)
     # 기다리는 동안 같은 판정이 되풀이되어, 판정이나 까닭이 바뀔 때만 적음
@@ -330,8 +330,8 @@ def diagnose(table, job):
     return code, result
 
 
-def outcome(table, job):
-    code, result = diagnose(table, job)
+def outcome(table, job, *extra):
+    code, result = diagnose(table, job, *extra)
     return code, result["verdict"], result.get("cause")
 
 
@@ -345,22 +345,26 @@ def conf_without_checkpoints():
     return target
 
 
+BROKEN_BRANCH = "audit"
+
+
 def break_commits(table):
-    """도는 작업의 표 속성을 숫자가 아닌 값으로 바꿔 다음 커밋부터 실패하게 함."""
+    """도는 작업이 쓰는 브랜치를 태그로 바꿈. Iceberg는 태그에 커밋하지 못해 다음 커밋부터 실패함."""
     from data_check.sources import load_iceberg
 
-    name, broken = f"lake.shop.{table}", {"write.manifest.target-size-bytes": "x"}
-    with load_iceberg(name).transaction() as change:
-        change.set_properties(broken)
-    found = load_iceberg(name).metadata.properties
-    expect(broken.items() <= found.items(), f"표 속성이 바뀌지 않음: {found}")
+    name = f"lake.shop.{table}"
+    opened = load_iceberg(name)
+    head = opened.metadata.refs[BROKEN_BRANCH].snapshot_id
+    opened.manage_snapshots().remove_branch(BROKEN_BRANCH).create_tag(head, BROKEN_BRANCH).commit()
+    found = load_iceberg(name).metadata.refs[BROKEN_BRANCH].snapshot_ref_type
+    expect(found == "tag", f"태그로 바뀌지 않음: {found}")
 
 
-def submit(table, settings_text, create=True, where="", **options):
+def submit(table, settings_text, create=True, where="", hint="", **options):
     statements = ""
     if create:
         statements = f"CREATE TABLE lake.shop.{table} (id BIGINT, customer BIGINT, amount DECIMAL(12, 2));\n"
-    statements += INSERT.format(table=table).replace(";", f" {where};")
+    statements += INSERT.format(table=f"{table}{hint}").replace(";", f" {where};")
     name = table if create else f"{table}-again"
     return sql(name, statements, settings_text, topic=STALL_TOPIC, **options)
 
@@ -383,7 +387,7 @@ def stall(admin):
         "filtered": {"settings_text": settings("v2"), "where": "WHERE id < 0"},
         "behind_v1": {"settings_text": settings("v1")},
         "reused_v2": {"settings_text": settings("v2") + fixed},
-        "failing": {"settings_text": settings("v1")},
+        "failing": {"settings_text": settings("v1"), "hint": f" /*+ OPTIONS('branch'='{BROKEN_BRANCH}') */"},
         "disabled": {"settings_text": settings("v1"), "conf": conf_without_checkpoints()},
         # 커밋이 되던 작업의 checkpoint 저장소를 나중에 망가뜨림
         "expiring": {
@@ -404,10 +408,17 @@ def stall(admin):
          f"rm -rf {directory}; touch {directory}; test -f {directory}"],
         cwd=HERE, check=True,
     )  # fmt: skip
-    wait("failing 100행", lambda: sum(ids("failing").values()) == 100)
+    wait("failing 첫 커밋", lambda: commits("failing", BROKEN_BRANCH))
     break_commits("failing")
-    for table, cause in (("failing", "commit_failing"), ("expiring", "checkpoint_not_completing")):
-        wait(f"{table} {cause}", lambda t=table, c=cause: outcome(t, jobs[t]) == (1, "stalled", c), 180)
+    for table, cause, extra in (
+        ("failing", "commit_failing", ("--branch", BROKEN_BRANCH)),
+        ("expiring", "checkpoint_not_completing", ()),
+    ):
+        wait(
+            f"{table} {cause}",
+            lambda t=table, c=cause, e=extra: outcome(t, jobs[t], *e) == (1, "stalled", c),
+            180,
+        )
 
     for table in ("idle_v1", "idle_v2", "behind_v1", "reused_v2"):
         wait(f"{table} 100행", lambda t=table: sum(ids(t).values()) == 100)
