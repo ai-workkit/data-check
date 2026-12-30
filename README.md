@@ -1,18 +1,20 @@
 # data-check
 
-데이터 파이프라인을 바꾸기 전후의 표를 비교하고, Flink 작업을 과거로 되돌려도 되는지 진단하는 명령줄 도구
+Flink 작업을 옛 savepoint로 되감기 전에 Iceberg 표에 중복이 생기는지 진단하는 명령줄 도구
 
-- 사람이나 AI가 파이프라인 코드를 고쳤을 때 결과 데이터가 그대로인지 행 단위로 확인함
-- Flink를 옛 savepoint로 되돌리기 전에 Iceberg 표의 상태를 보고 먼저 할 일을 알려 줌
+- 표에 이미 든 데이터와 savepoint를 견줘 먼저 할 일과 되돌릴 스냅샷을 알려 줌(`rewind`)
+- 작업은 RUNNING인데 표에 새 커밋이 없을 때 까닭을 가름(`stall`)
+- 파이프라인 코드를 바꾸기 전후의 표를 행 단위로 비교함(`compare`)
 - 읽기만 함. 표, Kafka, Flink를 바꾸지 않음
 
 ## 쓰는 때
 
 | 상황 | 명령 |
 |---|---|
+| 잘못된 배포를 되돌리려고 옛 savepoint에서 다시 시작하려 함 | `rewind`로 먼저 진단 |
+| checkpoint는 성공하는데 Iceberg 표에 새 커밋이 없음 | `stall`로 까닭을 확인 |
 | Flink SQL을 고쳤고 같은 입력에서 결과가 같은지 보고 싶음 | `compare`로 예전 결과 표와 새 결과 표를 비교 |
 | DB를 다른 서버로 넘긴 뒤 Iceberg 복사본에 빠진 변경이 있는지 의심됨 | `compare`로 Postgres와 Iceberg를 비교 |
-| 잘못된 배포를 되돌리려고 옛 savepoint에서 다시 시작하려 함 | `rewind`로 먼저 진단 |
 
 ## 설치
 
@@ -24,39 +26,6 @@ uv tool install "ai-workkit-data-check[kafka] @ git+https://github.com/ai-workki
 
 - 처음 읽을 때 DuckDB가 `iceberg`, `postgres`, `httpfs` 확장을 내려받음. 인터넷이 막힌 곳에서는 미리 설치해 둬야 함
 - Iceberg 카탈로그는 [pyiceberg 설정](https://py.iceberg.apache.org/configuration/)(`~/.pyiceberg.yaml`이나 `PYICEBERG_CATALOG__...` 환경 변수)에서 읽음
-
-## 표 비교
-
-```bash
-data-check compare \
-  --left  iceberg:lake.shop.orders_old \
-  --right iceberg:lake.shop.orders_new \
-  --key order_id --ignore loaded_at --tolerance amount=0.01 \
-  --markdown result.md --json result.json
-```
-
-읽을 수 있는 표
-
-| 종류 | 적는 법 |
-|---|---|
-| Iceberg | `iceberg:카탈로그.네임스페이스.표`. 뒤에 `@스냅샷번호`, `@태그`, `@브랜치`를 붙일 수 있음 |
-| Postgres | `postgres:환경변수이름/스키마.표`. 접속 주소는 그 환경 변수에 둠 |
-| Parquet | `parquet:경로` |
-
-- 빠진 키, 더 생긴 키, 행 수가 다른 키(중복), 값이 다른 키를 따로 셈
-- 결과에는 키만 보임. 달라진 값까지 보려면 `--show-values`를 줌
-- 아직 도착하지 않은 행이 있을 수 있으면 `--lag-column updated_at --lag 10m`을 줌. 최근 10분 안에 바뀐 행의 차이는 실패 대신 판정 불가로 셈
-- Postgres의 자릿수 없는 `numeric`은 읽을 때 값이 깎여 비교를 멈춤. 허용 오차를 주거나 자릿수를 정한 뷰를 비교함
-- JSON은 글자 그대로, MAP은 항목 순서까지 비교함. 뜻은 같고 표기만 달라도 차이로 셈
-- 숫자 형이 달라 값이 깎일 수 있으면 비교를 멈춤. `--tolerance`를 준 열만 오차를 두고 비교함
-
-Flink 코드 변경을 확인하는 순서
-
-1. 같은 Kafka 구간을 읽도록 끝 위치를 고정함(`scan.bounded.mode = specific-offsets`)
-2. 예전 코드와 새 코드를 서로 다른 표에 씀
-3. 두 표를 `compare`로 비교함
-
-[`e2e/run.py`](e2e/run.py)의 `replay`가 이 순서를 그대로 돌림
 
 ## 되감기 진단
 
@@ -96,17 +65,100 @@ Flink 2.1.3과 Iceberg 1.12.0에서 잰 결과. 100행을 쓰고 savepoint를 �
   - `IcebergSink`: savepoint 번호의 커밋이 표에 따로 남아 되돌릴 수 있음. 220행으로 맞음
 - [apache/iceberg#10892](https://github.com/apache/iceberg/issues/10892)는 이 경우를 데이터 유실로 적음. 위 조건에서는 유실 없이 중복만 나왔음
 - 측정은 CI가 PR마다 다시 돌림([`e2e/run.py`](e2e/run.py))
+- 되돌린 뒤 표가 멈춰 보이면 [커밋이 멈춘 상태 진단](#커밋이-멈춘-상태-진단)
+
+## 커밋이 멈춘 상태 진단
+
+```bash
+data-check stall \
+  --table lake.shop.orders \
+  --flink-url http://jobmanager:8081 --job-id 0123456789abcdef0123456789abcdef \
+  --kafka-topic orders --kafka-bootstrap kafka:9092
+```
+
+- Iceberg 1.12.0의 `FlinkSink`와 `IcebergSink`는 새 데이터가 없어도 checkpoint 10개마다(표 속성 `flink.max-continuous-empty-commits`) 빈 커밋을 남김. 그보다 오래 커밋이 없으면 입력이 없어서 조용한 것과 구분됨
+- REST에 도는 작업이 하나면 `--job-id`를 생략함. 인증 헤더가 필요하면 `{"Authorization": "Bearer ..."}` 꼴의 JSON 파일을 `--flink-headers`로 줌
+- 입력은 `--kafka-topic`(마지막 데이터 커밋 뒤의 시각을 가진 레코드가 있는지)이나 `--kafka-offsets`(표에 반영된 것으로 아는 위치 뒤에 레코드가 있는지)로 확인함. `--skip-kafka`면 조용한 작업은 판정 불가
+- 작업 그래프에 `네임스페이스.표`가 보이지 않으면(`uidSuffix`를 쓴 `IcebergSink` 등) 막힘으로 판정하지 않음. 이 표에 쓰는 것이 확실하면 `--writes-table`
+- REST를 못 쓰면 `--checkpoint-id 마지막_성공_번호 --restored-checkpoint-id 이어받은_번호`(상태 없이 시작했으면 0). 작업 상태, checkpoint 실패, 커미터 예외는 확인하지 못함
+
+| 결과 | 종료 코드 | 조건 |
+|---|---|---|
+| 커밋 중 | 0 | 이번 실행이 최근 checkpoint에서 데이터를 커밋함 |
+| 입력이 없어 조용함 | 0 | 빈 커밋은 이어지고, 마지막 데이터 커밋 뒤의 입력이 Kafka에 없음 |
+| 커밋이 막힘 | 1 | 아래 네 원인 중 하나 |
+| 판정 불가 | 2 | 입력은 있는데 빈 커밋만 남음, 다시 시작한 지 얼마 안 됨, 원인을 가르지 못함 |
+
+| 원인 | 근거 | 할 일 |
+|---|---|---|
+| 작업의 checkpoint 번호가 표에 적힌 번호보다 뒤 | checkpoint가 12개(빈 커밋 간격 10과 여유 2) 넘게 끝났는데 커밋이 없고 표의 번호가 앞섬 | sink마다 다름. 아래 표 |
+| 커미터가 실패를 되풀이함 | 마지막 커밋 뒤 예외 기록의 stack trace에 Iceberg 커미터가 두 번 이상(작업이 다시 시작하는 중이면 한 번) | 카탈로그, 저장소, 표 설정 확인 |
+| checkpoint를 켜지 않음 | REST에 checkpoint 설정이 없음 | 간격을 주고 다시 시작 |
+| checkpoint가 끝나지 않음 | 간격의 3배와 timeout 중 긴 시간 동안 끝난 checkpoint가 없음 | checkpoint 실패 까닭 확인 |
+
+번호가 뒤처졌을 때(Flink 2.1.3과 Iceberg 1.12.0에서 잰 결과)
+
+| sink | 이렇게 되는 경우 | 막힌 동안의 데이터 |
+|---|---|---|
+| `FlinkSink` | 옛 savepoint에서 다시 시작함 | 미뤘다가 번호를 넘기면 함께 커밋. 되감은 것이면 중복 |
+| `IcebergSink` | job id를 고정한 배포를 상태 없이 다시 시작함 | 버려짐. 번호를 넘긴 뒤에도 표에 없음 |
+
+- `IcebergSink`의 유실은 [apache/iceberg#18098](https://github.com/apache/iceberg/issues/18098). [#18123](https://github.com/apache/iceberg/pull/18123)에서 고쳤고 1.12.0에는 들어 있지 않음
+- 되감기에서 멈추는 경우는 [apache/iceberg#10892](https://github.com/apache/iceberg/issues/10892)
+
+잘못 판정할 수 있는 경우
+
+- 같은 operator id로 같은 표에 쓰는 작업이 둘이면 다른 작업의 번호를 원인으로 붙일 수 있음
+- 표 속성의 빈 커밋 간격을 작업이 뜬 뒤에 바꿨으면 작업이 쓰는 값과 어긋남
+- 조건에 걸려 모두 버려지는 입력, watermark가 멈춘 window, 읽지 않는 source는 서로 가리지 못해 판정 불가
+- 입력 확인은 레코드 시각을 씀. 생산자의 시계가 어긋났거나 과거 시각을 넣는 토픽에서는 「입력 없음」이 틀릴 수 있음
+- 마지막 데이터 커밋 직후(checkpoint 간격과 5초 안)에 들어와 버려진 입력은 세지 않음
+- `DynamicIcebergSink`는 대상이 아님. `--writes-table`을 주지 않음
+
+## 표 비교
+
+```bash
+data-check compare \
+  --left  iceberg:lake.shop.orders_old \
+  --right iceberg:lake.shop.orders_new \
+  --key order_id --ignore loaded_at --tolerance amount=0.01 \
+  --markdown result.md --json result.json
+```
+
+읽을 수 있는 표
+
+| 종류 | 적는 법 |
+|---|---|
+| Iceberg | `iceberg:카탈로그.네임스페이스.표`. 뒤에 `@스냅샷번호`, `@태그`, `@브랜치`를 붙일 수 있음 |
+| Postgres | `postgres:환경변수이름/스키마.표`. 접속 주소는 그 환경 변수에 둠 |
+| Parquet | `parquet:경로` |
+
+- 빠진 키, 더 생긴 키, 행 수가 다른 키(중복), 값이 다른 키를 따로 셈
+- 결과에는 키만 보임. 달라진 값까지 보려면 `--show-values`를 줌
+- 아직 도착하지 않은 행이 있을 수 있으면 `--lag-column updated_at --lag 10m`을 줌. 최근 10분 안에 바뀐 행의 차이는 실패 대신 판정 불가로 셈
+- Postgres의 자릿수 없는 `numeric`은 읽을 때 값이 깎여 비교를 멈춤. 허용 오차를 주거나 자릿수를 정한 뷰를 비교함
+- JSON은 글자 그대로, MAP은 항목 순서까지 비교함. 뜻은 같고 표기만 달라도 차이로 셈
+- 숫자 형이 달라 값이 깎일 수 있으면 비교를 멈춤. `--tolerance`를 준 열만 오차를 두고 비교함
+
+Flink 코드 변경을 확인하는 순서
+
+1. 같은 Kafka 구간을 읽도록 끝 위치를 고정함(`scan.bounded.mode = specific-offsets`)
+2. 예전 코드와 새 코드를 서로 다른 표에 씀
+3. 두 표를 `compare`로 비교함
+
+[`e2e/run.py`](e2e/run.py)의 `replay`가 이 순서를 그대로 돌림
 
 ## 종료 코드
 
 | 코드 | 뜻 |
 |---|---|
-| 0 | 통과, 또는 그대로 되돌려도 됨 |
-| 1 | 차이를 찾음, 표부터 되돌려야 함, 되돌리면 안 됨 |
+| 0 | 그대로 되돌려도 됨, 커밋 중, 입력이 없어 조용함, 비교 통과 |
+| 1 | 표부터 되돌려야 함, 되돌리면 안 됨, 커밋이 막힘, 차이를 찾음 |
 | 2 | 확인하지 못함. 접속 실패, 0행 비교, 같은 시점끼리의 비교, 결과 파일 쓰기 실패, 잘못 적은 명령도 여기에 들어감 |
 
 ## 확인한 것과 못 한 것
 
 - 확인함: Kafka 4.3, Flink 2.1, Iceberg REST 카탈로그, S3 호환 저장소, equality delete가 있는 표, 로컬 Postgres
 - 확인하지 못함: AWS Glue 카탈로그와 실제 S3, Google Cloud Storage와 Azure(읽지 않음), 수억 행 규모의 표, DB 전환을 실제로 일으킨 상황, 다른 Flink·Iceberg 판, 압축(compact) 토픽에서 중간에 지워진 레코드
+- `stall`에서 확인하지 못함: 인증이 있는 Flink REST, HA와 application 모드의 실제 배포, checkpoint 간격이 긴 작업, 병렬도가 높은 작업, 다른 Flink·Iceberg 판
 - 두 표를 임시 파일에 통째로 옮겨 담아 비교함. 큰 표는 `--where`로 구간을 나누고 `--memory-limit`을 줌
