@@ -370,9 +370,11 @@ def stall(admin):
         # 첫 커밋부터 실패하게 숫자가 아닌 표 속성을 줌
         "failing": {"settings_text": settings("v1"), "properties": "'write.manifest.target-size-bytes'='x'"},
         "disabled": {"settings_text": settings("v1"), "conf": conf_without_checkpoints()},
+        # 커밋이 되던 작업의 checkpoint 저장소를 나중에 망가뜨림
         "expiring": {
             "settings_text": settings("v1")
-            + "SET 'execution.checkpointing.timeout'='1 ms';\n"
+            + "SET 'execution.checkpointing.dir'='file:///state/broken';\n"
+            + "SET 'execution.checkpointing.timeout'='1 s';\n"
             + "SET 'execution.checkpointing.tolerable-failed-checkpoints'='1000000';\n"
         },
     }
@@ -380,6 +382,13 @@ def stall(admin):
     expect(jobs["reused_v2"] == FIXED_JOB, f"job id를 고정하지 못함: {jobs['reused_v2']}")
 
     expect(outcome("disabled", jobs["disabled"]) == (1, "stalled", "checkpoint_disabled"), "checkpoint 끔")
+    wait("expiring 100행", lambda: sum(ids("expiring").values()) == 100)
+    directory = f"/state/broken/{jobs['expiring']}"
+    subprocess.run(
+        ["docker", "compose", "exec", "-T", "jobmanager", "sh", "-c",
+         f"rm -rf {directory}; touch {directory}; test -f {directory}"],
+        cwd=HERE, check=True,
+    )  # fmt: skip
     for table, cause in (("failing", "commit_failing"), ("expiring", "checkpoint_not_completing")):
         wait(f"{table} {cause}", lambda t=table, c=cause: outcome(t, jobs[t]) == (1, "stalled", c), 180)
 
