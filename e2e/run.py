@@ -3,6 +3,9 @@
 표마다 같은 순서를 밟음: 100행 → savepoint → 100행 더 → 작업 중지 → 진단 → savepoint에서 다시 시작.
 `naive` 표는 그대로 다시 시작하고, `rollback` 표는 진단이 알려 준 스냅샷으로 되돌린 뒤 다시 시작함.
 `waiting` 표는 커밋을 기다리는 데이터를 품은 savepoint를 씀. `FlinkSink`는 되돌리면 작업이 시작되지 못함.
+
+마지막의 `stall`은 커밋이 없는 작업을 만들어 `data-check stall`의 판정이 갈리는지 봄. 입력이 없어 조용한
+작업, 번호가 뒤처져 막힌 작업, 커밋이 실패하는 작업, checkpoint가 없거나 끝나지 않는 작업.
 """
 
 import json
@@ -42,7 +45,7 @@ CREATE CATALOG lake WITH ('type'='iceberg', 'catalog-type'='rest', 'uri'='http:/
   'io-impl'='org.apache.iceberg.aws.s3.S3FileIO', 's3.endpoint'='http://s3:9090',
   's3.path-style-access'='true');
 CREATE TEMPORARY TABLE orders (id BIGINT, customer BIGINT, amount DECIMAL(12, 2)) WITH (
-  'connector'='kafka', 'topic'='orders', 'properties.bootstrap.servers'='kafka:9092',
+  'connector'='kafka', 'topic'='{topic}', 'properties.bootstrap.servers'='kafka:9092',
   'properties.group.id'='{name}', 'scan.startup.mode'='earliest-offset', 'format'='json'{bounded});
 """
 
@@ -65,12 +68,13 @@ def flink(path, body=None):
         return json.load(response)
 
 
-def sql(name, statements, settings="", bounded=""):
+def sql(name, statements, settings="", bounded="", topic="orders", conf="/opt/flink/conf"):
     """SQL을 제출하고 마지막 작업의 번호를 냄."""
     file = WORK / "sql" / f"{name}.sql"
-    file.write_text(settings + SETUP.format(name=name, bounded=bounded) + statements)
+    file.write_text(settings + SETUP.format(name=name, bounded=bounded, topic=topic) + statements)
     done = subprocess.run(
-        ["docker", "compose", "exec", "-T", "jobmanager", "bin/sql-client.sh", "-f", f"/sql/{file.name}"],
+        ["docker", "compose", "exec", "-T", "-e", f"FLINK_CONF_DIR={conf}", "jobmanager",
+         "bin/sql-client.sh", "-f", f"/sql/{file.name}"],
         cwd=HERE, capture_output=True, text=True, timeout=180,
     )  # fmt: skip
     jobs = re.findall(r"Job ID: ([0-9a-f]{32})", done.stdout)
@@ -100,11 +104,11 @@ def check(*arguments):
     return done.returncode, json.loads(file.read_text())
 
 
-def produce(first, last):
+def produce(first, last, topic="orders"):
     producer = Producer({"bootstrap.servers": KAFKA})
     for i in range(first, last + 1):
         value = {"id": i, "customer": i % 10, "amount": round(i * 1.37, 2)}
-        producer.produce("orders", json.dumps(value).encode(), partition=0)
+        producer.produce(topic, json.dumps(value).encode(), partition=0)
     if producer.flush(30):
         raise SystemExit("Kafka에 다 쓰지 못함")
 
@@ -310,6 +314,211 @@ def main():
     )  # fmt: skip
     expect((code, result["verdict"]) == (1, "unsafe") and "100부터 149까지" in result["blockers"][0], result)
     replay()
+    stall(admin)
+
+
+FIXED_JOB = "c0ffee" + "0" * 26
+STALL_TOPIC = "stall_in"
+PRINTED = set()
+
+
+def commits(table, branch="main"):
+    """표에 남은 Flink 커밋의 (checkpoint 번호, 데이터 파일 수). 새것부터."""
+    from data_check.rewind import history
+    from data_check.sources import load_iceberg
+
+    metadata = load_iceberg(f"lake.shop.{table}").metadata
+    if branch not in metadata.refs:
+        return []
+    return [
+        (int(c.summary["flink.max-committed-checkpoint-id"]), int(c.summary.get("added-data-files", 0)))
+        for c in history(metadata, branch)
+        if "flink.max-committed-checkpoint-id" in c.summary
+    ]
+
+
+def diagnose(table, job, *extra):
+    code, result = check(
+        "stall", "--table", f"lake.shop.{table}", "--flink-url", "http://127.0.0.1:8081", "--job-id", job,
+        "--kafka-topic", STALL_TOPIC, "--kafka-bootstrap", KAFKA, *extra,
+    )  # fmt: skip
+    line = json.dumps({table: [code, result]}, ensure_ascii=False)
+    # 기다리는 동안 같은 판정이 되풀이되어, 판정이나 까닭이 바뀔 때만 적음
+    seen = (table, job, result["verdict"], result.get("cause"))
+    if seen not in PRINTED:
+        PRINTED.add(seen)
+        print(line, flush=True)
+    return code, result
+
+
+def outcome(table, job, *extra):
+    code, result = diagnose(table, job, *extra)
+    return code, result["verdict"], result.get("cause")
+
+
+def conf_without_checkpoints():
+    """checkpoint 간격이 빠진 Flink 설정 폴더. 0은 SET으로 줄 수 없어 제출하는 쪽의 설정에서 뺌."""
+    target = "/tmp/no-checkpoint-conf"
+    script = f"cp -r /opt/flink/conf {target} && sed -i '/interval: *2s/d' {target}/config.yaml"
+    subprocess.run(
+        ["docker", "compose", "exec", "-T", "jobmanager", "sh", "-c", script], cwd=HERE, check=True
+    )
+    return target
+
+
+BROKEN_BRANCH = "audit"
+
+
+def break_commits(table):
+    """도는 작업이 쓰는 브랜치를 태그로 바꿈. Iceberg는 태그에 커밋하지 못해 다음 커밋부터 실패함."""
+    from data_check.sources import load_iceberg
+
+    name = f"lake.shop.{table}"
+    opened = load_iceberg(name)
+    head = opened.metadata.refs[BROKEN_BRANCH].snapshot_id
+    opened.manage_snapshots().remove_branch(BROKEN_BRANCH).create_tag(head, BROKEN_BRANCH).commit()
+    found = load_iceberg(name).metadata.refs[BROKEN_BRANCH].snapshot_ref_type
+    expect(found == "tag", f"태그로 바뀌지 않음: {found}")
+
+
+def by_offsets(table, job, position):
+    """입력을 레코드 시각 대신 위치 파일로 확인함."""
+    file = WORK / "stall-offsets.json"
+    file.write_text(json.dumps({STALL_TOPIC: {"0": position}}))
+    code, result = check(
+        "stall", "--table", f"lake.shop.{table}", "--flink-url", "http://127.0.0.1:8081", "--job-id", job,
+        "--kafka-offsets", str(file), "--kafka-bootstrap", KAFKA,
+    )  # fmt: skip
+    return code, result["verdict"], result["input"]
+
+
+def submit(table, settings_text, create=True, where="", hint="", **options):
+    statements = ""
+    if create:
+        statements = f"CREATE TABLE lake.shop.{table} (id BIGINT, customer BIGINT, amount DECIMAL(12, 2));\n"
+    statements += INSERT.format(table=f"{table}{hint}").replace(";", f" {where};")
+    name = table if create else f"{table}-again"
+    return sql(name, statements, settings_text, topic=STALL_TOPIC, **options)
+
+
+def cluster_up():
+    try:
+        return flink("/overview")["taskmanagers"] > 0
+    except OSError:
+        return False
+
+
+def stall(admin):
+    admin.create_topics([NewTopic(STALL_TOPIC, 1, 1)])[STALL_TOPIC].result(30)
+    produce(1, 100, STALL_TOPIC)
+    pool = ThreadPoolExecutor(8)
+    fixed = f"SET '$internal.pipeline.job-id'='{FIXED_JOB}';\n"
+    plans = {
+        "idle_v1": {"settings_text": settings("v1")},
+        "idle_v2": {"settings_text": settings("v2")},
+        "filtered": {"settings_text": settings("v2"), "where": "WHERE id < 0"},
+        "behind_v1": {"settings_text": settings("v1")},
+        "reused_v2": {"settings_text": settings("v2") + fixed},
+        "failing": {"settings_text": settings("v1"), "hint": f" /*+ OPTIONS('branch'='{BROKEN_BRANCH}') */"},
+        "disabled": {"settings_text": settings("v1"), "conf": conf_without_checkpoints()},
+        # 커밋이 되던 작업의 checkpoint 저장소를 나중에 망가뜨림
+        "expiring": {
+            "settings_text": settings("v1")
+            + "SET 'execution.checkpointing.dir'='file:///state/broken';\n"
+            + "SET 'execution.checkpointing.timeout'='1 s';\n"
+            + "SET 'execution.checkpointing.tolerable-failed-checkpoints'='1000000';\n"
+        },
+        # 같은 고장을 tolerable 기본값(0)으로 겪으면 작업이 실패와 재시작을 되풀이함
+        "restarting": {
+            "settings_text": settings("v1") + "SET 'execution.checkpointing.dir'='file:///state/broken';\n"
+        },
+    }
+    jobs = dict(zip(plans, pool.map(lambda t: submit(t, **plans[t]), plans), strict=True))
+    expect(jobs["reused_v2"] == FIXED_JOB, f"job id를 고정하지 못함: {jobs['reused_v2']}")
+
+    expect(outcome("disabled", jobs["disabled"]) == (1, "stalled", "checkpoint_disabled"), "checkpoint 끔")
+    for table in ("expiring", "restarting"):
+        wait(f"{table} 100행", lambda t=table: sum(ids(t).values()) == 100)
+        directory = f"/state/broken/{jobs[table]}"
+        subprocess.run(
+            ["docker", "compose", "exec", "-T", "jobmanager", "sh", "-c",
+             f"rm -rf {directory}; touch {directory}; test -f {directory}"],
+            cwd=HERE, check=True,
+        )  # fmt: skip
+    wait("failing 첫 커밋", lambda: commits("failing", BROKEN_BRANCH))
+    break_commits("failing")
+    for table, cause, extra in (
+        ("failing", "commit_failing", ("--branch", BROKEN_BRANCH)),
+        ("expiring", "checkpoint_not_completing", ()),
+        ("restarting", "restart_loop", ()),
+    ):
+        wait(
+            f"{table} {cause}",
+            lambda t=table, c=cause, e=extra: outcome(t, jobs[t], *e) == (1, "stalled", c),
+            180,
+        )
+
+    for table in ("idle_v1", "idle_v2", "behind_v1", "reused_v2"):
+        wait(f"{table} 100행", lambda t=table: sum(ids(t).values()) == 100)
+    path, _ = savepoint(jobs["behind_v1"])
+    taken = read_checkpoint_id(local(path))
+
+    # 새 데이터가 없어도 커밋이 남아야 판정의 바탕이 성립함
+    for table in ("idle_v1", "idle_v2"):
+        data = next(number for number, files in commits(table) if files)
+        wait(f"{table} 빈 커밋", lambda t=table, n=data: commits(t)[0][0] >= n + 10 and not commits(t)[0][1])
+        code, result = diagnose(table, jobs[table])
+        expect((code, result["verdict"], result["input"]) == (0, "idle", "none"), result)
+    expect(diagnose("idle_v1", jobs["idle_v1"])[1]["sink"] == "FlinkSink", "sink 종류")
+    expect(diagnose("idle_v2", jobs["idle_v2"])[1]["sink"] == "IcebergSink", "sink 종류")
+
+    wait("filtered 빈 커밋", lambda: (c := commits("filtered")) and c[0][0] >= 20)
+    code, result = diagnose("filtered", jobs["filtered"])
+    expect((code, result["verdict"], result["input"]) == (2, "undecidable", "new"), result)
+    expect(by_offsets("filtered", jobs["filtered"], 0) == (2, "undecidable", "new"), "위치 뒤에 입력이 있음")
+    expect(by_offsets("idle_v1", jobs["idle_v1"], 100) == (0, "idle", "none"), "위치 뒤에 입력이 없음")
+
+    wait("behind_v1 번호", lambda: commits("behind_v1")[0][0] >= taken + 50, 180)
+    wait("reused_v2 번호", lambda: commits("reused_v2")[0][0] >= 40, 180)
+
+    produce(101, 110, STALL_TOPIC)
+    for table in ("idle_v1", "idle_v2"):
+        wait(f"{table} 110행", lambda t=table: sum(ids(t).values()) == 110)
+        expect(outcome(table, jobs[table]) == (0, "committing", None), "데이터를 커밋하는 작업")
+    list(pool.map(cancel, jobs.values()))
+
+    # FlinkSink: 옛 savepoint에서 다시 시작하면 지난 번호를 넘길 때까지 막힘
+    last = commits("behind_v1")[0][0]
+    job = submit("behind_v1", settings("v1", path), create=False)
+    wait("behind_v1 다시 시작", lambda: restarted(job) > 0)
+    expect(outcome("behind_v1", job)[:2] == (2, "undecidable"), "다시 시작한 직후에는 판정하지 않음")
+    wait("behind_v1 checkpoint", lambda: restarted(job) > taken + 14)
+    code, result = diagnose("behind_v1", job)
+    expect((code, result["cause"], result["sink"]) == (1, "checkpoint_behind_table", "FlinkSink"), result)
+    expect(commits("behind_v1")[0][0] == last and restarted(job) < last, "아직 막혀 있어야 함")
+    cancel(job)
+
+    # IcebergSink: job id가 같고 번호가 작으면 버림. 끝난 job id는 다시 받지 않아 클러스터를 새로 띄움
+    subprocess.run(["docker", "compose", "restart", "jobmanager", "taskmanager"], cwd=HERE, check=True)
+    wait("클러스터 다시 시작", cluster_up)
+    last = commits("reused_v2")[0][0]
+    rows = sum(ids("reused_v2").values())
+    job = submit("reused_v2", settings("v2") + fixed, create=False)
+    expect(job == FIXED_JOB, job)
+    wait("reused_v2 다시 시작", lambda: restarted(job) > 0)
+    produce(201, 210, STALL_TOPIC)
+    wait("reused_v2 checkpoint", lambda: restarted(job) > 14)
+    code, result = diagnose("reused_v2", job)
+    expect((code, result["cause"], result["sink"]) == (1, "checkpoint_behind_table", "IcebergSink"), result)
+    expect(restarted(job) < last and sum(ids("reused_v2").values()) == rows, "아직 막혀 있어야 함")
+    wait("reused_v2 번호 넘김", lambda: restarted(job) > last + 3, 180)
+    produce(211, 220, STALL_TOPIC)
+    wait("reused_v2 다시 커밋", lambda: all(ids("reused_v2")[i] for i in range(211, 221)))
+    found = ids("reused_v2")
+    expect(not any(found[i] for i in range(201, 211)), "막힌 동안의 행은 버려짐")
+    expect(outcome("reused_v2", job) == (0, "committing", None), "번호를 넘긴 뒤")
+    cancel(job)
+    print("커밋 없음 진단: 조용한 정상, 가릴 수 없음, 다섯 가지 막힘이 갈림")
 
 
 def replay():

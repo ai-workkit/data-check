@@ -17,13 +17,24 @@ import duckdb
 
 from data_check import compare as comparing
 from data_check import rewind as rewinding
+from data_check import stall as stalling
 from data_check.errors import Undecidable
-from data_check.flink import manifest_writer, read_checkpoint_id, read_waiting_manifests
-from data_check.kafka import check_offsets, read_offsets
+from data_check.flink import manifest_writer, read_checkpoint_id, read_job, read_waiting_manifests
+from data_check.kafka import check_offsets, input_after, input_between, read_offsets
 from data_check.report import to_markdown
 from data_check.sources import load_iceberg
 
-_EXIT = {"pass": 0, "safe": 0, "fail": 1, "unsafe": 1, "rollback_first": 1, "undecidable": 2}
+_EXIT = {
+    "pass": 0,
+    "safe": 0,
+    "committing": 0,
+    "idle": 0,
+    "stalled": 1,
+    "fail": 1,
+    "unsafe": 1,
+    "rollback_first": 1,
+    "undecidable": 2,
+}
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
@@ -105,7 +116,35 @@ def build_parser() -> argparse.ArgumentParser:
 
     rewind.add_argument("--kafka-config", type=Path, help="인증 등 librdkafka 설정 JSON 파일")
 
-    for command in (compare, rewind):
+    stall = commands.add_parser("stall", help="작업은 도는데 표에 새 커밋이 없는 까닭을 진단함")
+    stall.add_argument("--table", required=True, help="카탈로그.네임스페이스.표")
+    stall.add_argument("--branch", default="main")
+    stall.add_argument("--operator-id", help="표에 쓰는 Flink 작업이 여럿일 때 고를 operator id")
+    where = stall.add_mutually_exclusive_group(required=True)
+    where.add_argument("--flink-url", help="Flink REST 주소(예: http://jobmanager:8081)")
+    where.add_argument(
+        "--checkpoint-id", type=_positive, help="REST를 못 쓸 때, 마지막으로 성공한 checkpoint 번호"
+    )
+    stall.add_argument("--flink-headers", type=Path, help='인증 헤더 JSON 파일({"Authorization": "..."})')
+    stall.add_argument("--job-id", help="Flink 작업 id. REST에 도는 작업이 하나면 없어도 됨")
+    stall.add_argument(
+        "--restored-checkpoint-id",
+        type=_positive,
+        help="--checkpoint-id와 씀. 작업을 이어받은 checkpoint 번호, 상태 없이 시작했으면 0",
+    )
+    stall.add_argument(
+        "--writes-table",
+        action="store_true",
+        help="이 작업이 이 표에 쓴다고 확인함(작업 그래프에 이름이 없을 때)",
+    )
+    inputs = stall.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--kafka-topic", action="append", help="작업이 읽는 토픽. 여러 번 적을 수 있음")
+    inputs.add_argument("--kafka-offsets", help='표에 반영된 것으로 아는 위치 JSON({"토픽": {"0": 123}})')
+    inputs.add_argument("--skip-kafka", action="store_true", help="입력 확인을 건너뜀. 결과에 남음")
+    stall.add_argument("--kafka-bootstrap", help="Kafka 주소. --kafka-topic이나 --kafka-offsets와 함께 씀")
+    stall.add_argument("--kafka-config", type=Path, help="인증 등 librdkafka 설정 JSON 파일")
+
+    for command in (compare, rewind, stall):
         command.add_argument("--json", type=Path, help="결과 JSON을 쓸 파일")
         command.add_argument("--markdown", type=Path, help="결과 Markdown을 쓸 파일")
     return parser
@@ -128,6 +167,8 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
                 memory_limit=arguments.memory_limit,
             ),
         )
+    if arguments.command == "stall":
+        return _stall(arguments)
     opened = load_iceberg(arguments.table)
     waiting: dict[int, bool] | None = None
     carried: set[tuple[str, str, int]] = set()
@@ -163,6 +204,40 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _stall(arguments: argparse.Namespace) -> dict[str, Any]:
+    # 표를 Flink보다 먼저 읽어야 표의 번호가 작업의 번호보다 앞서 보이는 엇갈림이 없음
+    opened = load_iceberg(arguments.table)
+    job = None
+    if arguments.flink_url:
+        job = read_job(arguments.flink_url, arguments.job_id, arguments.flink_headers)
+    bootstrap, config = arguments.kafka_bootstrap, arguments.kafka_config
+    find_input: stalling.FindInput | None = None
+    if arguments.kafka_topic:
+        topics = arguments.kafka_topic
+
+        def find_input(after: int, before: int) -> list[str]:
+            return input_between(bootstrap, topics, after, before, config)
+
+    elif arguments.kafka_offsets:
+        offsets = read_offsets(arguments.kafka_offsets)
+
+        def find_input(after: int, before: int) -> list[str]:
+            return input_after(bootstrap, offsets, config)
+
+    return stalling.diagnose(
+        opened.metadata,
+        arguments.table,
+        job=job,
+        checkpoint_id=arguments.checkpoint_id,
+        restored_id=arguments.restored_checkpoint_id,
+        job_id=arguments.job_id,
+        branch=arguments.branch,
+        operator_id=arguments.operator_id,
+        writes_table=arguments.writes_table,
+        find_input=find_input,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     arguments = parser.parse_args(argv)
@@ -170,6 +245,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--lag-column과 --lag는 함께 적음")
     if arguments.command == "rewind" and bool(arguments.kafka_offsets) != bool(arguments.kafka_bootstrap):
         parser.error("--kafka-offsets와 --kafka-bootstrap은 함께 적음")
+    if arguments.command == "stall":
+        if bool(arguments.kafka_topic or arguments.kafka_offsets) != bool(arguments.kafka_bootstrap):
+            parser.error("--kafka-topic이나 --kafka-offsets는 --kafka-bootstrap과 함께 적음")
+        if arguments.flink_url and arguments.restored_checkpoint_id is not None:
+            parser.error("--restored-checkpoint-id는 --checkpoint-id와 씀")
+        if arguments.checkpoint_id is not None and arguments.flink_headers:
+            parser.error("--flink-headers는 --flink-url과 씀")
     try:
         result = _run(arguments)
     except Undecidable as error:

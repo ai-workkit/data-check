@@ -271,3 +271,11 @@ def test_a_restart_is_not_hidden_by_one_waiting_manifest(table, tmp_path):
     (tmp_path / "_metadata").write_bytes(metadata(checkpoint=10) + state)
     base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--savepoint", str(tmp_path)]
     assert main([*base, "--savepoint-time", now.isoformat()]) == 2
+
+
+def test_a_later_number_committed_before_the_savepoint_is_not_safe(table):
+    flink(table, 10, "sink_a")
+    flink(table, 11, "sink_a")
+    now = moment()
+    result = diagnose(table.metadata, "lake.shop.orders", 10, savepoint_time=now)
+    assert result["verdict"] == "undecidable" and "어긋나는" in result["doubts"][0]

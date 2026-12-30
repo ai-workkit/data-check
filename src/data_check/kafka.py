@@ -1,8 +1,10 @@
-"""savepoint에 적힌 Kafka 위치의 데이터가 아직 남아 있는지 봄. 읽기만 함."""
+"""Kafka에 남은 위치와 새로 들어온 입력을 봄. 메시지를 읽어 가거나 위치를 저장하지 않음."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -42,10 +44,10 @@ def _read_config(path: Path | None) -> dict[str, Any]:
     return config
 
 
-def check_offsets(bootstrap: str, offsets: Offsets, config: Path | None = None) -> list[str]:
-    """다시 읽을 수 없는 까닭. 비어 있으면 모든 위치가 남아 있음."""
+@contextmanager
+def _consumer(bootstrap: str, config: Path | None) -> Iterator[Any]:
     try:
-        from confluent_kafka import Consumer, KafkaException, TopicPartition
+        from confluent_kafka import Consumer, KafkaException
     except ImportError as error:
         raise Undecidable("Kafka를 확인하려면 kafka 추가 기능을 설치해야 함") from error
     consumer: Any = Consumer(
@@ -57,6 +59,18 @@ def check_offsets(bootstrap: str, offsets: Offsets, config: Path | None = None) 
         }
     )
     try:
+        yield consumer
+    except KafkaException as error:
+        raise Undecidable(f"Kafka를 확인하지 못함: {error}") from error
+    finally:
+        consumer.close()
+
+
+def check_offsets(bootstrap: str, offsets: Offsets, config: Path | None = None) -> list[str]:
+    """다시 읽을 수 없는 까닭. 비어 있으면 모든 위치가 남아 있음."""
+    with _consumer(bootstrap, config) as consumer:
+        from confluent_kafka import TopicPartition
+
         problems = []
         for topic, partitions in sorted(offsets.items()):
             metadata = consumer.list_topics(topic, timeout=15).topics[topic]
@@ -78,7 +92,50 @@ def check_offsets(bootstrap: str, offsets: Offsets, config: Path | None = None) 
                         f"{topic}-{partition}: 위치 {offset}이 끝({high})보다 뒤. 토픽을 다시 만든 듯함"
                     )
         return problems
-    except KafkaException as error:
-        raise Undecidable(f"Kafka를 확인하지 못함: {error}") from error
-    finally:
-        consumer.close()
+
+
+def _partitions(consumer: Any, topic: str) -> list[int]:
+    metadata = consumer.list_topics(topic, timeout=15).topics[topic]
+    if metadata.error is not None:
+        raise Undecidable(f"Kafka 토픽 {topic}을 읽지 못함: {metadata.error}")
+    return sorted(metadata.partitions)
+
+
+def input_between(
+    bootstrap: str, topics: Sequence[str], after_ms: int, before_ms: int, config: Path | None = None
+) -> list[str]:
+    """레코드 시각이 `after_ms`와 `before_ms` 사이인 레코드가 있는 파티션. 시각 색인만 물음."""
+    with _consumer(bootstrap, config) as consumer:
+        from confluent_kafka import TopicPartition
+
+        def first(topic: str, partition: int, since: int) -> int:
+            """`since` 이후 첫 레코드의 위치. 없으면 -1."""
+            [found] = consumer.offsets_for_times([TopicPartition(topic, partition, since)], timeout=15)
+            if found.error is not None:
+                raise Undecidable(f"Kafka {topic}-{partition}의 시각 색인을 읽지 못함: {found.error}")
+            return int(found.offset)
+
+        found = []
+        for topic in sorted(set(topics)):
+            for partition in _partitions(consumer, topic):
+                start = first(topic, partition, after_ms)
+                if start < 0:
+                    continue
+                end = first(topic, partition, before_ms)
+                if end < 0 or end > start:
+                    found.append(f"{topic}-{partition}")
+        return found
+
+
+def input_after(bootstrap: str, offsets: Offsets, config: Path | None = None) -> list[str]:
+    """적힌 위치 뒤에 레코드가 더 있는 파티션. 위치 파일에 없는 파티션은 처음부터 셈."""
+    with _consumer(bootstrap, config) as consumer:
+        from confluent_kafka import TopicPartition
+
+        found = []
+        for topic, partitions in sorted(offsets.items()):
+            for partition in _partitions(consumer, topic):
+                low, high = consumer.get_watermark_offsets(TopicPartition(topic, partition), timeout=15)
+                if high > max(low, partitions.get(partition, low)):
+                    found.append(f"{topic}-{partition}")
+        return found
