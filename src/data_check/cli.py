@@ -19,7 +19,13 @@ from data_check import compare as comparing
 from data_check import rewind as rewinding
 from data_check import stall as stalling
 from data_check.errors import Undecidable
-from data_check.flink import manifest_writer, read_checkpoint_id, read_job, read_waiting_manifests
+from data_check.flink import (
+    manifest_writer,
+    read_checkpoint_id,
+    read_job,
+    read_waiting_manifests,
+    savepoint_job_id,
+)
 from data_check.kafka import check_offsets, input_after, input_between, read_offsets
 from data_check.report import to_markdown
 from data_check.sources import load_iceberg
@@ -54,6 +60,13 @@ def _tolerance(text: str) -> tuple[str, float]:
     if not separator or not column or not math.isfinite(number) or number < 0:
         raise argparse.ArgumentTypeError("열=오차로 적음(예: amount=0.01)")
     return column, number
+
+
+def _job_id(text: str) -> str:
+    # 짧게 받으면 다른 작업의 id도 앞부분이 맞을 수 있음
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", text):
+        raise argparse.ArgumentTypeError("job id는 32자리 16진수")
+    return text.lower()
 
 
 def _time(text: str) -> datetime:
@@ -98,6 +111,9 @@ def build_parser() -> argparse.ArgumentParser:
     rewind.add_argument("--table", required=True, help="카탈로그.네임스페이스.표")
     rewind.add_argument("--branch", default="main")
     rewind.add_argument("--operator-id", help="표에 쓰는 Flink 작업이 여럿일 때 고를 operator id")
+    rewind.add_argument(
+        "--job-id", type=_job_id, help="savepoint를 만든 작업의 job id. savepoint 폴더 이름으로 모를 때 줌"
+    )
     point = rewind.add_mutually_exclusive_group(required=True)
     point.add_argument("--savepoint", help="savepoint 폴더나 _metadata 파일")
     point.add_argument("--checkpoint-id", type=_positive, help="savepoint의 checkpoint 번호")
@@ -172,7 +188,10 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
     opened = load_iceberg(arguments.table)
     waiting: dict[int, bool] | None = None
     carried: set[tuple[str, str, int]] = set()
+    jobs = [arguments.job_id] if arguments.job_id else []
     if arguments.savepoint:
+        if named := savepoint_job_id(arguments.savepoint):
+            jobs.append(named)
         checkpoint_id = read_checkpoint_id(arguments.savepoint)
         places = [opened.metadata.location]
         for name in ("write.metadata.path", "flink.manifests.location"):
@@ -200,6 +219,7 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
         independent_writers=arguments.independent_writers,
         waiting=waiting,
         carried=carried,
+        savepoint_jobs=jobs,
         kafka_problems=problems,
     )
 

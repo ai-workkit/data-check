@@ -62,11 +62,13 @@ def diagnose(
     waiting: Mapping[int, bool] | None = None,
     kafka_problems: Sequence[str] | None = None,
     carried: Collection[tuple[str, str, int]] = (),
+    savepoint_jobs: Collection[str] = (),
 ) -> dict[str, Any]:
     """`verdict`: safe(그대로 되돌림), rollback_first(표부터 되돌림), unsafe(되돌리면 안 됨), undecidable.
 
     `waiting`은 savepoint가 품은 커밋 대기 manifest의 checkpoint 번호와 파일이 모두 남아 있는지. savepoint를
     읽지 못했으면 None. `carried`는 그 manifest마다의 (job id, operator id, checkpoint 번호).
+    `savepoint_jobs`는 savepoint를 만든 작업의 job id(또는 그 앞부분)로 알려진 것.
     """
     commits = history(metadata, branch)
     written = [c for c in commits if CHECKPOINT_ID in c.summary]
@@ -91,6 +93,11 @@ def diagnose(
     after = [c for c in mine if c.checkpoint_id > checkpoint_id]
     before = [c for c in mine if c.checkpoint_id <= checkpoint_id]
     doubts = _numbering_doubts(before, after, checkpoint_id, savepoint_time, carried)
+    if before and before[0].checkpoint_id == checkpoint_id:
+        # savepoint 번호의 manifest는 savepoint를 만든 작업이 쓴 것
+        known = [*savepoint_jobs]
+        known += [job for job, operator, n in carried if (operator, n) == (operator_id, checkpoint_id)]
+        doubts += _writer_doubts(before[0], checkpoint_id, known)
     warnings: list[str] = []
     blockers = [f"Kafka: {problem}" for problem in kafka_problems or ()]
     # 작업을 멈추지 않고 만든 savepoint는 커밋을 일으키지 않음. FlinkSink는 그때 대기 중이던 데이터를 다음
@@ -206,6 +213,22 @@ def _numbering_doubts(
             "작업을 상태 없이 새로 시작해 번호를 다시 센 표이거나 savepoint 시각을 잘못 적음"
         ]
     return []
+
+
+def _writer_doubts(commit: _Commit, checkpoint_id: int, known: Sequence[str]) -> list[str]:
+    """번호가 같아도 다른 작업의 커밋일 수 있음. 상태 없이 시작한 작업은 그 번호까지 다시 셈."""
+    if not known:
+        return [
+            f"savepoint를 만든 작업의 job id를 몰라 checkpoint {checkpoint_id}의 커밋이 그 작업의 것인지 "
+            "확인하지 못함. --job-id로 줌"
+        ]
+    writer = commit.summary.get("flink.job-id", "")
+    if all(writer.startswith(job) for job in known):
+        return []
+    return [
+        f"checkpoint {checkpoint_id}의 커밋을 쓴 작업({writer or '기록 없음'})이 savepoint를 만든 작업"
+        f"({', '.join(sorted(set(known)))})과 다름"
+    ]
 
 
 def _committed(commit: _Commit) -> datetime:

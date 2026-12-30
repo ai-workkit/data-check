@@ -14,6 +14,8 @@ from data_check.kafka import read_offsets
 from data_check.rewind import diagnose
 
 DATA = pa.table({"id": pa.array([1, 2])})
+JOB = "0123456789abcdef0123456789abcdef"
+OTHER = "f" * 32
 
 
 @pytest.fixture
@@ -21,11 +23,11 @@ def table(lake: Catalog):
     return lake.create_table("shop.orders", schema=DATA.schema)
 
 
-def flink(table, checkpoint, operator="sink-a"):
+def flink(table, checkpoint, operator="sink-a", job=JOB):
     table.append(
         DATA,
         snapshot_properties={
-            "flink.job-id": "job",
+            "flink.job-id": job,
             "flink.operator-id": operator,
             "flink.max-committed-checkpoint-id": str(checkpoint),
         },
@@ -34,6 +36,7 @@ def flink(table, checkpoint, operator="sink-a"):
 
 
 def check(table, checkpoint, **options):
+    options.setdefault("savepoint_jobs", [JOB])
     return diagnose(table.metadata, "lake.shop.orders", checkpoint, **options)
 
 
@@ -157,7 +160,7 @@ def test_command_line_writes_both_reports(table, tmp_path, capsys):
     flink(table, 4)
     (tmp_path / "_metadata").write_bytes(metadata(checkpoint=3))
     files = ["--json", str(tmp_path / "r.json"), "--markdown", str(tmp_path / "r.md")]
-    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka"]
+    base = ["rewind", "--table", "lake.shop.orders", "--job-id", JOB, "--skip-kafka"]
     assert main([*base, "--savepoint", str(tmp_path), *files]) == 1
     result = json.loads((tmp_path / "r.json").read_text())
     assert result["verdict"] == "rollback_first"
@@ -220,7 +223,16 @@ def test_deleted_waiting_manifests_block_the_rewind(table, tmp_path):
     assert read_waiting_manifests(str(tmp_path), [table.metadata.location]) == {
         name.format(3): 3, name.format(5): 5,
     }  # fmt: skip
-    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--savepoint", str(tmp_path)]
+    base = [
+        "rewind",
+        "--table",
+        "lake.shop.orders",
+        "--job-id",
+        JOB,
+        "--skip-kafka",
+        "--savepoint",
+        str(tmp_path),
+    ]
     base += ["--savepoint-time", now.isoformat(), "--json", str(tmp_path / "r.json")]
     assert main(base) == 1
     result = json.loads((tmp_path / "r.json").read_text())
@@ -237,11 +249,11 @@ def test_deleted_waiting_manifests_block_the_rewind(table, tmp_path):
     ("manifest", "verdict"),
     [
         # savepoint를 만들 때 9번은 커밋 전이었고 그 뒤에 들어감
-        ("job-sink_a-00000-0-9-00001.avro", "rollback_first"),
+        (f"{JOB}-sink_a-00000-0-9-00001.avro", "rollback_first"),
         # 다른 작업, 다른 operator, 다른 번호의 파일은 근거가 아님
-        ("other-sink_a-00000-0-9-00001.avro", "undecidable"),
-        ("job-sink_b-00000-0-9-00001.avro", "undecidable"),
-        ("job-sink_a-00000-0-8-00001.avro", "undecidable"),
+        (f"{OTHER}-sink_a-00000-0-9-00001.avro", "undecidable"),
+        (f"{JOB}-sink_b-00000-0-9-00001.avro", "undecidable"),
+        (f"{JOB}-sink_a-00000-0-8-00001.avro", "undecidable"),
         (None, "undecidable"),
     ],
 )
@@ -252,7 +264,16 @@ def test_a_commit_the_savepoint_was_still_waiting_for_is_not_a_restart(table, tm
     flink(table, 11, "sink_a")
     state = f"p{table.metadata.location}/metadata/{manifest}\x00".encode() if manifest else b""
     (tmp_path / "_metadata").write_bytes(metadata(checkpoint=10) + state)
-    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--savepoint", str(tmp_path)]
+    base = [
+        "rewind",
+        "--table",
+        "lake.shop.orders",
+        "--job-id",
+        JOB,
+        "--skip-kafka",
+        "--savepoint",
+        str(tmp_path),
+    ]
     main([*base, "--savepoint-time", now.isoformat(), "--json", str(tmp_path / "r.json")])
     result = json.loads((tmp_path / "r.json").read_text())
     assert result["verdict"] == verdict
@@ -267,9 +288,18 @@ def test_a_restart_is_not_hidden_by_one_waiting_manifest(table, tmp_path):
     for number in (8, 9):
         flink(table, number, "sink_a")
     table.maintenance.expire_snapshots().by_id(old).commit()
-    state = f"p{table.metadata.location}/metadata/job-sink_a-00000-0-9-00001.avro\x00".encode()
+    state = f"p{table.metadata.location}/metadata/{JOB}-sink_a-00000-0-9-00001.avro\x00".encode()
     (tmp_path / "_metadata").write_bytes(metadata(checkpoint=10) + state)
-    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--savepoint", str(tmp_path)]
+    base = [
+        "rewind",
+        "--table",
+        "lake.shop.orders",
+        "--job-id",
+        JOB,
+        "--skip-kafka",
+        "--savepoint",
+        str(tmp_path),
+    ]
     assert main([*base, "--savepoint-time", now.isoformat()]) == 2
 
 
@@ -277,5 +307,47 @@ def test_a_later_number_committed_before_the_savepoint_is_not_safe(table):
     flink(table, 10, "sink_a")
     flink(table, 11, "sink_a")
     now = moment()
-    result = diagnose(table.metadata, "lake.shop.orders", 10, savepoint_time=now)
+    result = check(table, 10, savepoint_time=now)
     assert result["verdict"] == "undecidable" and "어긋나는" in result["doubts"][0]
+
+
+def test_the_same_number_from_another_job_is_not_the_savepoint(table, tmp_path):
+    for number in (8, 9):
+        flink(table, number)
+    flink(table, 10, job=OTHER)
+    flink(table, 20, job=OTHER)
+    result = check(table, 10)
+    assert (result["verdict"], result["plan"]) == ("undecidable", [])
+    assert OTHER in result["doubts"][0]
+    unknown = check(table, 10, savepoint_jobs=[])
+    assert unknown["verdict"] == "undecidable" and "--job-id" in unknown["doubts"][0]
+    assert check(table, 10, savepoint_jobs=[OTHER[:6]])["verdict"] == "rollback_first"
+
+
+@pytest.mark.parametrize(
+    ("folder", "verdict"),
+    [
+        (f"savepoint-{JOB[:6]}-0a1b2c3d4e5f", 1),
+        (f"savepoint-{OTHER[:6]}-0a1b2c3d4e5f", 2),
+        (f"{JOB}/chk-3", 1),
+        (f"{OTHER}/chk-3", 2),
+        ("copied", 2),
+    ],
+)
+def test_the_savepoint_folder_names_its_job(table, tmp_path, folder, verdict):
+    flink(table, 3)
+    flink(table, 4)
+    (tmp_path / folder).mkdir(parents=True)
+    (tmp_path / folder / "_metadata").write_bytes(metadata(checkpoint=3))
+    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--savepoint"]
+    assert main([*base, str(tmp_path / folder)]) == verdict
+    assert main([*base, str(tmp_path / folder / "_metadata")]) == verdict
+
+
+def test_a_waiting_manifest_of_the_same_number_names_the_job(table, tmp_path):
+    flink(table, 10)
+    flink(table, 11)
+    state = f"p{table.metadata.location}/metadata/{OTHER}-sink-a-00000-0-10-00001.avro\x00".encode()
+    (tmp_path / "_metadata").write_bytes(metadata(checkpoint=10) + state)
+    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--job-id", JOB, "--savepoint"]
+    assert main([*base, str(tmp_path)]) == 2

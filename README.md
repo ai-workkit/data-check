@@ -39,6 +39,8 @@ data-check rewind \
 
 - `offsets.json`은 savepoint에 적힌 위치: `{"orders": {"0": 1200, "1": 1187}}`. Flink의 [State Processor API](https://nightlies.apache.org/flink/flink-docs-stable/docs/libs/state_processor_api/)로 뽑음
 - `--savepoint-time`은 savepoint를 시작한 시각. 작업을 상태 없이 새로 시작하면 체크포인트 번호가 1부터 다시 시작돼 번호만으로는 앞뒤를 틀릴 수 있음. 표에 savepoint 번호로 쓴 커밋이 없으면 꼭 필요함
+- 상태 없이 새로 시작한 다른 작업도 같은 번호를 커밋할 수 있어, savepoint 번호의 커밋은 savepoint를 만든 작업이 썼는지 확인함. job id는 Flink의 폴더 이름(`savepoint-<job id 앞 6자리>-…`, 남겨 둔 checkpoint는 `<job id>/chk-N`)과 savepoint가 품은 같은 번호의 manifest에서 읽음. 폴더 이름을 바꿨거나 `--checkpoint-id`만 주면 `--job-id`가 필요하고, 모르면 판정 불가
+- job id를 고정한 배포는 작업이 달라도 job id가 같아 이 확인으로 가르지 못함
 - 앞 번호의 커밋은 savepoint 시작보다 늦게 표에 들어갈 수 있음. savepoint가 그 번호의 manifest를 커밋 대기로 품었으면 되감기 전의 데이터로 봄. 품지 않았으면 가릴 근거가 없어 판정 불가(savepoint를 시작할 때 커밋이 이미 진행 중이었던 경우, `--checkpoint-id`만 준 경우)
 - 인증이 필요한 Kafka는 librdkafka 설정을 JSON 파일에 적어 `--kafka-config`로 줌
 - Kafka를 확인하지 않으려면 `--skip-kafka`를 적음. 확인하지 않았다는 사실이 결과에 남음
@@ -48,7 +50,7 @@ data-check rewind \
 |---|---|
 | 그대로 되돌려도 됨 | 이 작업이 savepoint보다 뒤에 쓴 커밋이 없고, 다른 작업이 뒤에 쓴 커밋도 없거나 무관하다고 확인함 |
 | 표부터 되돌려야 함 | 뒤에 쓴 커밋이 있음. 되돌릴 스냅샷 번호와 순서를 알려 줌 |
-| 판정 불가 | 번호와 시각이 어긋나거나, 표에 savepoint 번호로 쓴 커밋이 없는데 savepoint 파일을 주지 않았거나, savepoint 뒤에 다른 작업이 쓴 커밋이 남음. 무관한 작업이면 `--independent-writers`를 줌 |
+| 판정 불가 | 번호와 시각이 어긋나거나, savepoint 번호의 커밋을 쓴 작업이 savepoint를 만든 작업인지 확인하지 못하거나, 표에 savepoint 번호로 쓴 커밋이 없는데 savepoint 파일을 주지 않았거나, savepoint 뒤에 다른 작업이 쓴 커밋이 남음. 무관한 작업이면 `--independent-writers`를 줌 |
 | 되돌리면 안 됨 | 되돌릴 스냅샷이 없거나, 다른 작업이 쓴 커밋이 함께 사라지거나, Kafka 데이터가 이미 지워지거나, savepoint가 품은 커밋 대기 파일이 이미 지워짐 |
 
 ### 표를 그대로 두고 되돌리면 생기는 일
