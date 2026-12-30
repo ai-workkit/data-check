@@ -351,3 +351,35 @@ def test_a_waiting_manifest_of_the_same_number_names_the_job(table, tmp_path):
     (tmp_path / "_metadata").write_bytes(metadata(checkpoint=10) + state)
     base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--job-id", JOB, "--savepoint"]
     assert main([*base, str(tmp_path)]) == 2
+
+
+@pytest.mark.parametrize("shared", ["000000", "ffffff"])
+def test_a_shared_job_id_prefix_names_no_job(table, tmp_path, shared):
+    writer = shared + "0123456789abcdef0123456789"
+    flink(table, 3, job=writer)
+    flink(table, 4, job=writer)
+    folder = tmp_path / f"savepoint-{shared}-0a1b2c3d4e5f"
+    folder.mkdir()
+    (folder / "_metadata").write_bytes(metadata(checkpoint=3))
+    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--savepoint", str(folder)]
+    assert main(base) == 2
+    # 전체 job id를 알면 그것으로 견줌
+    assert main([*base, "--job-id", writer]) == 1
+    assert main([*base, "--job-id", shared + "f" * 26]) == 2
+
+
+@pytest.mark.parametrize("given", [JOB[:6], JOB[:31], JOB + "0", "g" * 32, ""])
+def test_a_partial_job_id_is_refused(given):
+    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--checkpoint-id", "3"]
+    with pytest.raises(SystemExit) as stopped:
+        main([*base, "--job-id", given])
+    assert stopped.value.code == 2
+
+
+def test_a_manifest_of_an_earlier_number_does_not_name_the_job(table, tmp_path):
+    flink(table, 10)
+    flink(table, 11)
+    state = f"p{table.metadata.location}/metadata/{OTHER}-sink-a-00000-0-9-00001.avro\x00".encode()
+    (tmp_path / "_metadata").write_bytes(metadata(checkpoint=10) + state)
+    base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--job-id", JOB, "--savepoint"]
+    assert main([*base, str(tmp_path)]) == 1
