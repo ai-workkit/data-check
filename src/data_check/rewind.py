@@ -155,6 +155,7 @@ def diagnose(
         "operator_id": operator_id,
         "savepoint_checkpoint_id": checkpoint_id,
         "latest_committed_checkpoint_id": numbers[0],
+        "kept_checkpoint_id": before[0].checkpoint_id if before else None,
         "commits_after_savepoint": len(after),
         "records_added_after_savepoint": sum(int(c.summary.get("added-records", 0)) for c in after),
         "current_snapshot_id": commits[0].snapshot.snapshot_id,

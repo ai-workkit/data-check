@@ -2,7 +2,7 @@
 
 표마다 같은 순서를 밟음: 100행 → savepoint → 100행 더 → 작업 중지 → 진단 → savepoint에서 다시 시작.
 `naive` 표는 그대로 다시 시작하고, `rollback` 표는 진단이 알려 준 스냅샷으로 되돌린 뒤 다시 시작함.
-`waiting` 표는 커밋을 기다리는 데이터를 품은 savepoint를 씀. 되돌리면 작업이 시작되지 못하는 경우임.
+`waiting` 표는 커밋을 기다리는 데이터를 품은 savepoint를 씀. `FlinkSink`는 되돌리면 작업이 시작되지 못함.
 """
 
 import json
@@ -176,7 +176,8 @@ def rewind(table, point):
     path, taken = point
     base = ["rewind", "--table", f"lake.shop.{table}", "--savepoint", local(path), "--savepoint-time", taken]
     code, result = check(*base, "--kafka-offsets", str(WORK / "offsets.json"), "--kafka-bootstrap", KAFKA)
-    expected = "unsafe" if table.startswith("waiting") else "rollback_first"
+    # IcebergSink는 savepoint가 품은 데이터를 savepoint 번호의 커밋으로 따로 남겨 되돌릴 수 있음
+    expected = "unsafe" if table == "waiting_v1" else "rollback_first"
     expect((code, result["verdict"]) == (1, expected), result)
     if expected == "unsafe":
         expect("임시 파일이 이미 지워짐" in result["blockers"][0], result)
@@ -186,8 +187,11 @@ def rewind(table, point):
         opened = load_iceberg(f"lake.shop.{table}")
         opened.manage_snapshots().rollback_to_snapshot(result["rollback_snapshot_id"]).commit()
         code, again = check(*base, "--skip-kafka")
-        if table.startswith("rollback"):
-            expect(sum(ids(table).values()) == 100, "되돌린 표는 100행")
+        if expected == "rollback_first":
+            if table.startswith("rollback"):
+                expect(sum(ids(table).values()) == 100, "되돌린 표는 100행")
+            else:
+                expect(result["kept_checkpoint_id"] == result["savepoint_checkpoint_id"], result)
             expect((code, again["verdict"]) == (0, "safe"), again)
         else:
             # 표를 먼저 되돌린 뒤에 물어도 막아야 함
@@ -229,7 +233,7 @@ def main():
     expect(points.keys() == set(tables), "커밋을 기다리는 데이터를 품은 savepoint를 만들지 못함")
     list(pool.map(cancel, jobs.values()))
     outcomes = dict(zip(tables, pool.map(lambda t: rewind(t, points[t]), tables), strict=True))
-    list(pool.map(lambda t: stuck(t, outcomes.pop(t)[1]), ("waiting_v1", "waiting_v2")))
+    stuck("waiting_v1", outcomes.pop("waiting_v1")[1])
     tables = list(outcomes)
     produce(201, 220)
 
@@ -261,9 +265,10 @@ def main():
     )
     print(json.dumps(measured, ensure_ascii=False, indent=2))
     (WORK / "measured.json").write_text(json.dumps(measured, indent=2))
-    for version in ("v1", "v2"):
-        good = measured[f"rollback_{version}"]
+    for table in ("rollback_v1", "rollback_v2", "waiting_v2"):
+        good = measured[table]
         expect(good["rows"] == 220 and not good["missing"] and not good["doubled"], good)
+    for version in ("v1", "v2"):
         bad = measured[f"naive_{version}"]
         expect((bad["rows"], bad["doubled"], bad["missing"]) == (320, 100, []), bad)
     # FlinkSink는 지난 번호를 넘길 때까지 커밋을 미루고, IcebergSink는 바로 한 번 더 씀
