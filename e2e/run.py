@@ -360,6 +360,17 @@ def break_commits(table):
     expect(found == "tag", f"태그로 바뀌지 않음: {found}")
 
 
+def by_offsets(table, job, position):
+    """입력을 레코드 시각 대신 위치 파일로 확인함."""
+    file = WORK / "stall-offsets.json"
+    file.write_text(json.dumps({STALL_TOPIC: {"0": position}}))
+    code, result = check(
+        "stall", "--table", f"lake.shop.{table}", "--flink-url", "http://127.0.0.1:8081", "--job-id", job,
+        "--kafka-offsets", str(file), "--kafka-bootstrap", KAFKA,
+    )  # fmt: skip
+    return code, result["verdict"], result["input"]
+
+
 def submit(table, settings_text, create=True, where="", hint="", **options):
     statements = ""
     if create:
@@ -437,6 +448,8 @@ def stall(admin):
     wait("filtered 빈 커밋", lambda: (c := commits("filtered")) and c[0][0] >= 20)
     code, result = diagnose("filtered", jobs["filtered"])
     expect((code, result["verdict"], result["input"]) == (2, "undecidable", "new"), result)
+    expect(by_offsets("filtered", jobs["filtered"], 0) == (2, "undecidable", "new"), "위치 뒤에 입력이 있음")
+    expect(by_offsets("idle_v1", jobs["idle_v1"], 100) == (0, "idle", "none"), "위치 뒤에 입력이 없음")
 
     wait("behind_v1 번호", lambda: commits("behind_v1")[0][0] >= taken + 50, 180)
     wait("reused_v2 번호", lambda: commits("reused_v2")[0][0] >= 40, 180)
