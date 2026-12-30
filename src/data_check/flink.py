@@ -50,13 +50,15 @@ def read_waiting_manifests(path: str, folders: Iterable[str]) -> dict[str, int]:
 
 
 def savepoint_job_id(path: str) -> str | None:
-    """폴더 이름에서 savepoint를 만든 작업의 job id(또는 앞 6자리)를 읽음. 이름을 바꿨으면 None.
+    """폴더 이름에서 savepoint를 만든 작업의 job id(또는 앞 6자리)를 읽음. 알 수 없으면 None.
 
     Flink의 savepoint 폴더는 `savepoint-<job id 앞 6자리>-<임의값>`, 남겨 둔 checkpoint는 `<job id>/chk-N`.
+    Flink Kubernetes Operator 옛 판(1.4, 1.7)의 FlinkSessionJob은 id 앞 8자리가 늘 00000000이나 ffffffff라
+    그 앞 6자리로는 작업을 가르지 못함.
     """
     folder = _metadata_file(path).resolve().parent
     if found := re.fullmatch(r"savepoint-([0-9a-f]{6})-[0-9a-f]+", folder.name):
-        return found[1]
+        return None if found[1] in ("000000", "ffffff") else found[1]
     if re.fullmatch(r"chk-\d+", folder.name) and re.fullmatch(r"[0-9a-f]{32}", folder.parent.name):
         return folder.parent.name
     return None

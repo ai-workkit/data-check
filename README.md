@@ -39,12 +39,12 @@ data-check rewind \
 
 - `offsets.json`은 savepoint에 적힌 위치: `{"orders": {"0": 1200, "1": 1187}}`. Flink의 [State Processor API](https://nightlies.apache.org/flink/flink-docs-stable/docs/libs/state_processor_api/)로 뽑음
 - `--savepoint-time`은 savepoint를 시작한 시각. 작업을 상태 없이 새로 시작하면 체크포인트 번호가 1부터 다시 시작돼 번호만으로는 앞뒤를 틀릴 수 있음. 표에 savepoint 번호로 쓴 커밋이 없으면 꼭 필요함
-- 상태 없이 새로 시작한 다른 작업도 같은 번호를 커밋할 수 있어, savepoint 번호의 커밋은 savepoint를 만든 작업이 썼는지 확인함. job id는 Flink의 폴더 이름(`savepoint-<job id 앞 6자리>-…`, 남겨 둔 checkpoint는 `<job id>/chk-N`)과 savepoint가 품은 같은 번호의 manifest에서 읽음. 폴더 이름을 바꿨거나 `--checkpoint-id`만 주면 `--job-id`가 필요하고, 모르면 판정 불가
+- 상태 없이 새로 시작한 다른 작업도 같은 번호를 커밋할 수 있어, savepoint 번호의 커밋은 savepoint를 만든 작업이 썼는지 확인함. job id는 Flink의 폴더 이름(`savepoint-<job id 앞 6자리>-…`, 남겨 둔 checkpoint는 `<job id>/chk-N`. 앞 6자리가 `000000`이나 `ffffff`면 여러 작업이 겹칠 수 있어 쓰지 않음)과 savepoint가 품은 같은 번호의 manifest에서 읽음. 폴더 이름을 바꿨거나 `--checkpoint-id`만 주면 `--job-id`가 필요하고, 모르면 판정 불가
 - job id를 고정한 배포는 작업이 달라도 job id가 같아 이 확인으로 가르지 못함
 - 앞 번호의 커밋은 savepoint 시작보다 늦게 표에 들어갈 수 있음. savepoint가 그 번호의 manifest를 커밋 대기로 품었으면 되감기 전의 데이터로 봄. 품지 않았으면 가릴 근거가 없어 판정 불가(savepoint를 시작할 때 커밋이 이미 진행 중이었던 경우, `--checkpoint-id`만 준 경우)
 - 인증이 필요한 Kafka는 librdkafka 설정을 JSON 파일에 적어 `--kafka-config`로 줌
 - Kafka를 확인하지 않으려면 `--skip-kafka`를 적음. 확인하지 않았다는 사실이 결과에 남음
-- savepoint가 S3에 있으면 `_metadata` 파일만 내려받거나 `--checkpoint-id`로 번호를 적음
+- savepoint가 S3에 있으면 `_metadata` 파일만 내려받거나 `--checkpoint-id`로 번호를 적음. 내려받으면 폴더 이름이 달라질 수 있고 `--checkpoint-id`에는 폴더가 없으므로, 둘 다 `--job-id`가 필요함
 
 | 결과 | 뜻 |
 |---|---|
@@ -170,9 +170,23 @@ CREATE TEMPORARY VIEW rides AS SELECT * FROM rides_raw;
 CREATE TEMPORARY VIEW rides AS SELECT * FROM rides_raw UNION ALL SELECT * FROM rides_raw;
 ```
 
+   중복 제거를 거치는 코드라면 소스 표에 처리 시각 열을 두고, 그 순서로 첫 행을 남김
+
+```sql
+-- rides_raw의 열에 더함
+proc AS PROCTIME()
+
+CREATE TEMPORARY VIEW first_rides AS
+SELECT ride_id, zone, fare, event_time FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY ride_id ORDER BY proc ASC) AS rn FROM rides
+) WHERE rn = 1;
+```
+
+   먼저 도착한 행이 남음
+
 3. 시험 표 `once`, `again`(한 번씩 따로), `twice`(두 번)에 씀. 실행 전에 모든 `INSERT` 대상이 시험 표인지 확인함
 4. 대조군으로 PK 없는 추가 전용 표에도 한 번과 두 번을 씀
-5. `compare`로 아래 순서대로 판정함
+5. `compare`로 아래 순서대로 판정함. 시간 창 집계 표라면 `data-check compare --left iceberg:lake.test.once --right iceberg:lake.test.twice --key zone --key window_start`
 
 | 비교 | 결과 | 판정 |
 |---|---|---|
@@ -187,6 +201,7 @@ CREATE TEMPORARY VIEW rides AS SELECT * FROM rides_raw UNION ALL SELECT * FROM r
 - offset으로 중복을 거르는 작업은 거짓으로 통과함. 두 번째 배달의 offset이 첫 번째와 같음
 - 상태 TTL이 지난 뒤에 오는 중복과, 재시작 때 싱크가 다시 쓰는 중복은 시험하지 못함
 - `upsert-kafka`와 CDC 소스는 대상이 아님
+- 같은 `ride_id`에 내용이 다른 이벤트가 있으면 먼저 도착한 행이 남으므로, 도착 순서에 따라 결과가 달라짐
 
 [`e2e/run.py`](e2e/run.py)의 `redelivery`가 중복 제거가 없는 시간 창 집계는 실패하고 `ROW_NUMBER() ... rn = 1`로 거른 집계는 통과하는 것을 돌림
 
