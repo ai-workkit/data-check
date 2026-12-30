@@ -19,6 +19,8 @@ from data_check.errors import Undecidable
 # Flink의 Checkpoints 클래스가 쓰는 앞부분: 매직(int), 형식 판(int), checkpoint 번호(long). 빅엔디언
 _MAGIC = 0x4960672D
 _HEADER = struct.Struct(">Iiq")
+# checkpoint를 켜지 않은 작업의 간격. CheckpointCoordinatorConfiguration.DISABLED_CHECKPOINT_INTERVAL
+_DISABLED_INTERVAL = 2**63 - 1
 # 1판은 1.2 이전이라 번호 뒤의 꼴이 다르고, 7판부터는 아직 확인하지 않음
 _VERSIONS = range(2, 7)
 
@@ -161,8 +163,10 @@ def read_job(url: str, job_id: str | None = None, headers: Path | None = None) -
     picked = _pick_job(rest, job_id)
     try:
         detail = rest.get(f"/jobs/{picked}")
-        # checkpoint를 켜지 않은 작업은 404
+        # checkpoint를 켜지 않은 작업은 간격이 아주 큰 값이거나 404
         config = rest.get(f"/jobs/{picked}/checkpoints/config", missing_ok=True)
+        if config and int(config["interval"]) >= _DISABLED_INTERVAL:
+            config = None
         stats = rest.get(f"/jobs/{picked}/checkpoints", missing_ok=True) if config else None
         history = rest.get(f"/jobs/{picked}/exceptions?maxExceptions=20")
         latest = (stats or {}).get("latest") or {}

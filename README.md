@@ -93,7 +93,7 @@ data-check stall \
 |---|---|---|
 | 작업의 checkpoint 번호가 표에 적힌 번호보다 뒤 | checkpoint가 12개(빈 커밋 간격 10과 여유 2) 넘게 끝났는데 커밋이 없고 표의 번호가 앞섬 | sink마다 다름. 아래 표 |
 | 커미터가 실패를 되풀이함 | 마지막 커밋 뒤 예외 기록의 stack trace에 Iceberg 커미터가 두 번 이상(작업이 다시 시작하는 중이면 한 번) | 카탈로그, 저장소, 표 설정 확인 |
-| checkpoint를 켜지 않음 | REST에 checkpoint 설정이 없음 | 간격을 주고 다시 시작 |
+| checkpoint를 켜지 않음 | REST의 checkpoint 간격이 꺼짐 값(`Long.MAX_VALUE`)이거나 설정이 없음 | 간격을 주고 다시 시작 |
 | checkpoint가 끝나지 않음 | 간격의 3배와 timeout 중 긴 시간 동안 끝난 checkpoint가 없음 | checkpoint 실패 까닭 확인 |
 
 번호가 뒤처졌을 때(Flink 2.1.3과 Iceberg 1.12.0에서 잰 결과)

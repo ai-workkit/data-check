@@ -315,6 +315,8 @@ def test_rest_reading(rest, tmp_path):
     assert job.errors == ((3000, "a", "one\ntwo"),)
     assert "IcebergFilesCommitter" in job.operators
     assert set(seen) == {"Bearer t"}
+    answers[f"/jobs/{JOB}/checkpoints/config"] = {"interval": 2**63 - 1, "timeout": 60_000}
+    assert read_job(url, JOB).interval_ms is None
     del answers[f"/jobs/{JOB}/checkpoints/config"]
     assert read_job(url, JOB).interval_ms is None
     answers["/jobs/overview"]["jobs"].append({"jid": OLD, "name": "k", "state": "RUNNING"})
