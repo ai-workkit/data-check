@@ -2,6 +2,7 @@
 
 표마다 같은 순서를 밟음: 100행 → savepoint → 100행 더 → 작업 중지 → 진단 → savepoint에서 다시 시작.
 `naive` 표는 그대로 다시 시작하고, `rollback` 표는 진단이 알려 준 스냅샷으로 되돌린 뒤 다시 시작함.
+`waiting` 표는 커밋을 기다리는 데이터를 품은 savepoint를 씀. 되돌리면 작업이 시작되지 못하는 경우임.
 """
 
 import json
