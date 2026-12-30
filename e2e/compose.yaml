@@ -48,7 +48,7 @@ services:
         jobmanager.memory.process.size: 1600m
         taskmanager.memory.process.size: 3g
         web.refresh-interval: 100
-        taskmanager.numberOfTaskSlots: 8
+        taskmanager.numberOfTaskSlots: 10
         parallelism.default: 1
         execution.checkpointing.interval: 2s
         execution.checkpointing.dir: file:///state/checkpoints
