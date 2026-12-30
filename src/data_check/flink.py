@@ -40,6 +40,12 @@ def read_waiting_manifests(path: str, folders: Iterable[str]) -> dict[str, int]:
     return found
 
 
+def manifest_writer(manifest: str) -> tuple[str, str]:
+    """manifest 파일 이름 앞의 Flink job id와 operator id."""
+    job_id, _, operator_id = manifest.rsplit("/", 1)[-1].rsplit("-", 4)[0].partition("-")
+    return job_id, operator_id
+
+
 def read_checkpoint_id(path: str) -> int:
     """`_metadata` 파일이나 그 파일이 든 폴더에서 checkpoint 번호를 읽음."""
     if "://" in path and not path.startswith("file://"):

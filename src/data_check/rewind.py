@@ -7,7 +7,7 @@ Iceberg의 Flink sink는 커밋마다 스냅샷 요약에 checkpoint 번호를 �
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -61,11 +61,12 @@ def diagnose(
     independent_writers: bool = False,
     waiting: Mapping[int, bool] | None = None,
     kafka_problems: Sequence[str] | None = None,
+    carried: Collection[tuple[str, str, int]] = (),
 ) -> dict[str, Any]:
     """`verdict`: safe(그대로 되돌림), rollback_first(표부터 되돌림), unsafe(되돌리면 안 됨), undecidable.
 
     `waiting`은 savepoint가 품은 커밋 대기 manifest의 checkpoint 번호와 파일이 모두 남아 있는지. savepoint를
-    읽지 못했으면 None.
+    읽지 못했으면 None. `carried`는 그 manifest마다의 (job id, operator id, checkpoint 번호).
     """
     commits = history(metadata, branch)
     written = [c for c in commits if CHECKPOINT_ID in c.summary]
@@ -89,7 +90,7 @@ def diagnose(
 
     after = [c for c in mine if c.checkpoint_id > checkpoint_id]
     before = [c for c in mine if c.checkpoint_id <= checkpoint_id]
-    doubts = _numbering_doubts(before, after, checkpoint_id, savepoint_time)
+    doubts = _numbering_doubts(before, after, checkpoint_id, savepoint_time, carried)
     warnings: list[str] = []
     blockers = [f"Kafka: {problem}" for problem in kafka_problems or ()]
     # 작업을 멈추지 않고 만든 savepoint는 커밋을 일으키지 않음. FlinkSink는 그때 대기 중이던 데이터를 다음
@@ -174,7 +175,11 @@ def diagnose(
 
 
 def _numbering_doubts(
-    before: Sequence[_Commit], after: Sequence[_Commit], checkpoint_id: int, savepoint_time: datetime | None
+    before: Sequence[_Commit],
+    after: Sequence[_Commit],
+    checkpoint_id: int,
+    savepoint_time: datetime | None,
+    carried: Collection[tuple[str, str, int]],
 ) -> list[str]:
     """번호로 가린 앞뒤를 믿을 수 없는 까닭. 상태 없이 새로 시작한 작업은 번호를 1부터 다시 셈."""
     if savepoint_time is None:
@@ -184,7 +189,16 @@ def _numbering_doubts(
             f"savepoint 번호 {checkpoint_id}로 커밋한 스냅샷이 없어 번호만으로는 앞뒤를 가릴 수 없음. "
             "savepoint를 만든 시각을 --savepoint-time으로 줌"
         ]
-    late = [c for c in before if c.checkpoint_id < checkpoint_id and _committed(c) > savepoint_time]
+    # checkpoint가 끝난 뒤의 커밋이 끝나기 전에 savepoint가 시작되면 앞 번호가 늦게 들어감. savepoint가
+    # 그 번호의 manifest를 커밋 대기로 품었으면 되감기 전부터 있던 데이터임. 시각 여유는 두지 않음
+    late = [
+        c
+        for c in before
+        if c.checkpoint_id < checkpoint_id
+        and _committed(c) > savepoint_time
+        and (c.summary.get("flink.job-id", ""), c.summary.get(OPERATOR_ID, ""), c.checkpoint_id)
+        not in carried
+    ]
     early = [c for c in after if _committed(c) < savepoint_time]
     if late or early:
         return [

@@ -70,6 +70,7 @@ data-check rewind \
 
 - `offsets.json`은 savepoint에 적힌 위치: `{"orders": {"0": 1200, "1": 1187}}`. Flink의 [State Processor API](https://nightlies.apache.org/flink/flink-docs-stable/docs/libs/state_processor_api/)로 뽑음
 - `--savepoint-time`은 savepoint를 시작한 시각. 작업을 상태 없이 새로 시작하면 체크포인트 번호가 1부터 다시 시작돼 번호만으로는 앞뒤를 틀릴 수 있음. 표에 savepoint 번호로 쓴 커밋이 없으면 꼭 필요함
+- 앞 번호의 커밋은 savepoint 시작보다 늦게 표에 들어갈 수 있음. savepoint가 그 번호의 manifest를 커밋 대기로 품었으면 되감기 전의 데이터로 봄. 품지 않았으면 가릴 근거가 없어 판정 불가(savepoint를 시작할 때 커밋이 이미 진행 중이었던 경우, `--checkpoint-id`만 준 경우)
 - 인증이 필요한 Kafka는 librdkafka 설정을 JSON 파일에 적어 `--kafka-config`로 줌
 - Kafka를 확인하지 않으려면 `--skip-kafka`를 적음. 확인하지 않았다는 사실이 결과에 남음
 - savepoint가 S3에 있으면 `_metadata` 파일만 내려받거나 `--checkpoint-id`로 번호를 적음

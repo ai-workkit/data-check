@@ -18,7 +18,7 @@ import duckdb
 from data_check import compare as comparing
 from data_check import rewind as rewinding
 from data_check.errors import Undecidable
-from data_check.flink import read_checkpoint_id, read_waiting_manifests
+from data_check.flink import manifest_writer, read_checkpoint_id, read_waiting_manifests
 from data_check.kafka import check_offsets, read_offsets
 from data_check.report import to_markdown
 from data_check.sources import load_iceberg
@@ -130,6 +130,7 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
         )
     opened = load_iceberg(arguments.table)
     waiting: dict[int, bool] | None = None
+    carried: set[tuple[str, str, int]] = set()
     if arguments.savepoint:
         checkpoint_id = read_checkpoint_id(arguments.savepoint)
         places = [opened.metadata.location]
@@ -140,6 +141,7 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
         for manifest, number in read_waiting_manifests(arguments.savepoint, places).items():
             there = opened.io.new_input(manifest).exists()
             waiting[number] = waiting.get(number, True) and there
+            carried.add((*manifest_writer(manifest), number))
     else:
         checkpoint_id = arguments.checkpoint_id
     problems = None
@@ -156,6 +158,7 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
         savepoint_time=arguments.savepoint_time,
         independent_writers=arguments.independent_writers,
         waiting=waiting,
+        carried=carried,
         kafka_problems=problems,
     )
 
