@@ -91,6 +91,8 @@ class Job:
     failed: int
     # (시각, 예외 이름, stack trace). stack trace는 판정에만 쓰고 결과에 내보내지 않음
     errors: tuple[tuple[int, str, str], ...]
+    # checkpoint 사이에 두는 최소 시간
+    min_pause_ms: int = 0
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -192,6 +194,8 @@ def read_job(url: str, job_id: str | None = None, headers: Path | None = None) -
             restored_ms=int(restored["restore_timestamp"]) if restored else None,
             failed=int(((stats or {}).get("counts") or {}).get("failed", 0)),
             errors=tuple(errors),
+            min_pause_ms=int(config.get("min_pause", 0)) if config else 0,
         )
     except (KeyError, TypeError, AttributeError, ValueError) as error:
-        raise Undecidable(f"Flink REST 응답의 꼴이 다름({type(error).__name__}: {error})") from None
+        # 오류 글에는 응답의 값이 섞일 수 있어 종류만 남김
+        raise Undecidable(f"Flink REST 응답의 꼴이 다름({type(error).__name__})") from None

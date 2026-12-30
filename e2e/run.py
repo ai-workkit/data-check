@@ -407,23 +407,29 @@ def stall(admin):
             + "SET 'execution.checkpointing.timeout'='1 s';\n"
             + "SET 'execution.checkpointing.tolerable-failed-checkpoints'='1000000';\n"
         },
+        # 같은 고장을 tolerable 기본값(0)으로 겪으면 작업이 실패와 재시작을 되풀이함
+        "restarting": {
+            "settings_text": settings("v1") + "SET 'execution.checkpointing.dir'='file:///state/broken';\n"
+        },
     }
     jobs = dict(zip(plans, pool.map(lambda t: submit(t, **plans[t]), plans), strict=True))
     expect(jobs["reused_v2"] == FIXED_JOB, f"job id를 고정하지 못함: {jobs['reused_v2']}")
 
     expect(outcome("disabled", jobs["disabled"]) == (1, "stalled", "checkpoint_disabled"), "checkpoint 끔")
-    wait("expiring 100행", lambda: sum(ids("expiring").values()) == 100)
-    directory = f"/state/broken/{jobs['expiring']}"
-    subprocess.run(
-        ["docker", "compose", "exec", "-T", "jobmanager", "sh", "-c",
-         f"rm -rf {directory}; touch {directory}; test -f {directory}"],
-        cwd=HERE, check=True,
-    )  # fmt: skip
+    for table in ("expiring", "restarting"):
+        wait(f"{table} 100행", lambda t=table: sum(ids(t).values()) == 100)
+        directory = f"/state/broken/{jobs[table]}"
+        subprocess.run(
+            ["docker", "compose", "exec", "-T", "jobmanager", "sh", "-c",
+             f"rm -rf {directory}; touch {directory}; test -f {directory}"],
+            cwd=HERE, check=True,
+        )  # fmt: skip
     wait("failing 첫 커밋", lambda: commits("failing", BROKEN_BRANCH))
     break_commits("failing")
     for table, cause, extra in (
         ("failing", "commit_failing", ("--branch", BROKEN_BRANCH)),
         ("expiring", "checkpoint_not_completing", ()),
+        ("restarting", "restart_loop", ()),
     ):
         wait(
             f"{table} {cause}",
@@ -491,7 +497,7 @@ def stall(admin):
     expect(not any(found[i] for i in range(201, 211)), "막힌 동안의 행은 버려짐")
     expect(outcome("reused_v2", job) == (0, "committing", None), "번호를 넘긴 뒤")
     cancel(job)
-    print("커밋 없음 진단: 조용한 정상, 가릴 수 없음, 네 가지 막힘이 갈림")
+    print("커밋 없음 진단: 조용한 정상, 가릴 수 없음, 다섯 가지 막힘이 갈림")
 
 
 def replay():

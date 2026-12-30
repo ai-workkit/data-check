@@ -127,7 +127,8 @@ def diagnose(
             if (job_id is None or c.summary.get(JOB_ID) == job_id)
             and c.checkpoint_id <= latest
             and c.snapshot.timestamp_ms >= since
-            and (job is not None or c is newest)
+            # 번호만 받았으면 시각으로 가를 수 없어, 이어받은 번호 앞의 커밋은 지난 실행의 것으로 봄
+            and (job is not None or (c is newest and (restored_id is None or c.checkpoint_id > restored_id)))
         ),
         None,
     )
@@ -214,10 +215,12 @@ def _judge(
         return
     gap = latest - max(own.checkpoint_id if own else 0, restored_id or 0)
 
-    if own is not None and gap <= limit:
+    # 마지막으로 성공한 checkpoint 앞에 들어온 입력은 표에 있거나 걸러졌어야 함
+    checked_until = (job.latest_ms if job and job.latest_ms else _now()) - margin
+    # 다시 시작하면 이어받은 번호가 새로워지므로, 살아 있는지는 남긴 커밋부터 셈
+    if own is not None and latest - own.checkpoint_id <= limit:
         if _has_data(own):
-            found.verdict = "committing"
-            found.reasons.append(f"checkpoint {own.checkpoint_id}에서 데이터를 커밋함")
+            _judge_data_commit(found, own, latest, margin, checked_until, find_input)
             return
         found.reasons.append(
             f"checkpoint {own.checkpoint_id}에서 빈 커밋을 남김. 커미터는 살아 있고 새 파일이 없음"
@@ -225,20 +228,14 @@ def _judge(
         if find_input is None:
             found.doubts.append("입력이 없는 것인지 sink까지 오지 않는 것인지 Kafka를 봐야 함")
             return
-        before = own.snapshot.timestamp_ms - margin
-        if before <= after:
+        if checked_until <= after:
             found.doubts.append("마지막 데이터 커밋과 너무 가까워 입력을 가를 수 없음. 잠시 뒤 다시 돌림")
             return
-        if partitions := find_input(after, before):
-            found.input = "new"
-            found.doubts.append(
-                f"마지막 데이터 커밋 뒤에 들어온 입력이 있는데 sink는 빈 커밋을 남김: {partitions}. "
-                "조건에 걸려 모두 버려졌는지, watermark가 멈춰 window가 닫히지 않는지, "
-                "source가 읽지 않는지는 이 도구로 가리지 못함"
-            )
+        if partitions := find_input(after, checked_until):
+            _input_not_committed(found, partitions)
             return
         found.input, found.verdict = "none", "idle"
-        found.reasons.append("마지막 데이터 커밋 뒤에 들어온 입력이 없음")
+        found.reasons.append("마지막 데이터 커밋부터 마지막 checkpoint 직전까지 들어온 입력이 없음")
         return
 
     if find_input is not None:
@@ -291,6 +288,88 @@ def _judge(
     found.actions += {"FlinkSink": [deferred], "IcebergSink": [dropped]}.get(sink, [deferred, dropped])
 
 
+def _input_not_committed(found: _Finding, partitions: list[str]) -> None:
+    found.input, found.verdict = "new", "undecidable"
+    found.doubts.append(
+        f"마지막 데이터 커밋 뒤에 들어온 입력이 있는데 새 데이터 커밋이 없음: {partitions}. "
+        "조건에 걸려 모두 버려졌는지, watermark가 멈춰 window가 닫히지 않는지, "
+        "source가 읽지 않는지는 이 도구로 가리지 못함"
+    )
+
+
+def _judge_data_commit(
+    found: _Finding,
+    own: _Commit,
+    latest: int,
+    margin: int,
+    checked_until: int,
+    find_input: FindInput | None,
+) -> None:
+    """이번 실행의 마지막 커밋에 데이터가 있음. 그 뒤 checkpoint가 여럿 지났으면 입력도 봄."""
+    later = latest - own.checkpoint_id
+    reason = f"checkpoint {own.checkpoint_id}에서 데이터를 커밋함"
+    after = own.snapshot.timestamp_ms + margin
+    if find_input is None:
+        reason += f". 그 뒤 checkpoint {later}개 동안 들어온 입력은 확인하지 않음"
+    elif later > 1 and checked_until > after:
+        if partitions := find_input(after, checked_until):
+            found.reasons.append(reason)
+            _input_not_committed(found, partitions)
+            return
+        found.input = "none"
+        reason += ". 그 뒤 마지막 checkpoint 직전까지 들어온 입력이 없음"
+    found.verdict = "committing"
+    found.reasons.append(reason)
+
+
+def _cause_of(error: tuple[int, str, str]) -> str:
+    """예외의 종류만 냄. 글에는 데이터나 접속 정보가 섞일 수 있음."""
+    causes = _CAUSED_BY.findall(error[2])
+    return causes[-1] if causes else error[1]
+
+
+def _not_progressing(found: _Finding, job: Job, interval_ms: int) -> bool:
+    """마지막 성공 checkpoint 뒤의 일. 판정을 마쳤으면 참.
+
+    다시 시작하면 이어받은 번호와 시각이 새로워지므로, 성공한 checkpoint만 진행으로 셈.
+    """
+    succeeded = job.latest_ms or job.started_ms
+    errors = [e for e in job.errors if e[0] > succeeded]
+    restored = job.restored_ms if job.restored_ms and job.restored_ms > succeeded else None
+    age = job.now_ms - succeeded
+    limit = max(3 * max(interval_ms, job.min_pause_ms), job.timeout_ms)
+    since = f"마지막으로 성공한 checkpoint({_iso(job.latest_ms)})" if job.latest_ms else "작업을 시작한"
+    if len(errors) >= 2 and age > 2 * max(interval_ms, job.min_pause_ms):
+        last = max(errors)
+        found.verdict, found.cause = "stalled", "restart_loop"
+        found.reasons.append(
+            f"{since} 뒤 예외가 {len(errors)}번 남. 마지막은 {_iso(last[0])} {_cause_of(last)}. "
+            "성공한 checkpoint가 없으면 커밋도 없음"
+        )
+        found.actions.append(
+            "JobManager의 예외 기록에서 까닭(깨진 입력, checkpoint timeout, 메모리 등)을 고침"
+        )
+        return True
+    # 실패나 재시작이 방금이면 아직 모름. 한도를 넘긴 지 오래고 그 뒤 조용하면 끝난 checkpoint가 없는 것
+    events = [e[0] for e in errors] + ([restored] if restored else [])
+    if events and (age <= limit or job.now_ms - max(events) <= limit):
+        if errors or job.latest_ms or age > limit:
+            found.doubts.append(
+                f"{since} 뒤 작업이 실패했거나 다시 시작함. 되풀이되는지 아직 모르므로 "
+                "checkpoint가 성공할 때쯤 다시 돌림"
+            )
+            return True
+    if age > limit:
+        found.verdict, found.cause = "stalled", "checkpoint_not_completing"
+        found.reasons.append(
+            f"{age // 1000}초 동안 끝난 checkpoint가 없음(실패 {job.failed}개). "
+            "Iceberg sink는 checkpoint가 끝날 때만 커밋함"
+        )
+        found.actions.append("Flink의 checkpoint 실패 까닭(backpressure, 저장소, timeout)을 확인")
+        return True
+    return False
+
+
 def _job_broken(found: _Finding, job: Job, newest: _Commit | None) -> bool:
     """커밋 번호를 보기 전에 가려지는 것. 판정을 마쳤으면 참."""
     if job.state not in ("RUNNING", "RESTARTING", "FAILING"):
@@ -305,27 +384,17 @@ def _job_broken(found: _Finding, job: Job, newest: _Commit | None) -> bool:
     errors = [e for e in job.errors if e[0] > after and _COMMITTER.search(e[2])]
     # 한 번 실패하고 다시 시작해 도는 작업은 다음 커밋까지 기다려 봐야 함
     if len(errors) >= 2 or (errors and job.state != "RUNNING"):
-        when, name, trace = max(errors)
-        causes = _CAUSED_BY.findall(trace)
+        last = max(errors)
         found.verdict, found.cause = "stalled", "commit_failing"
         found.reasons.append(
-            f"마지막 커밋 뒤 커미터에서 예외가 {len(errors)}번 남. 마지막은 {_iso(when)} "
-            f"{causes[-1] if causes else name}"
+            f"마지막 커밋 뒤 커미터에서 예외가 {len(errors)}번 남. 마지막은 {_iso(last[0])} {_cause_of(last)}"
         )
         found.actions.append("JobManager의 예외 기록에서 자세한 글을 보고 카탈로그, 저장소, 표 설정을 확인")
         return True
-    if job.state != "RUNNING":
-        found.doubts.append(f"작업이 {job.state} 상태이고 커미터의 예외는 되풀이되지 않음")
+    if _not_progressing(found, job, job.interval_ms):
         return True
-    progressed = max(job.latest_ms or 0, job.restored_ms or 0, job.started_ms)
-    limit = max(3 * job.interval_ms, job.timeout_ms)
-    if job.now_ms - progressed > limit:
-        found.verdict, found.cause = "stalled", "checkpoint_not_completing"
-        found.reasons.append(
-            f"{(job.now_ms - progressed) // 1000}초 동안 끝난 checkpoint가 없음(실패 {job.failed}개). "
-            "Iceberg sink는 checkpoint가 끝날 때만 커밋함"
-        )
-        found.actions.append("Flink의 checkpoint 실패 까닭(backpressure, 저장소, timeout)을 확인")
+    if job.state != "RUNNING":
+        found.doubts.append(f"작업이 {job.state} 상태임. 잠시 뒤 다시 돌림")
         return True
     return False
 

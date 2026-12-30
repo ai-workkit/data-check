@@ -102,8 +102,8 @@ def test_an_idle_job_is_not_a_fault(quiet):
 
     verdict, cause, result = check(quiet, running(quiet, 21), find_input=record)
     assert (verdict, cause, result["input"]) == ("idle", None, "none")
-    data, empty = quiet.metadata.snapshots
-    assert windows == [(data.timestamp_ms + 7_000, empty.timestamp_ms - 7_000)]
+    data, _ = quiet.metadata.snapshots
+    assert windows == [(data.timestamp_ms + 7_000, running(quiet, 21).latest_ms - 7_000)]
 
 
 def test_empty_commits_with_new_input_are_undecidable(quiet):
@@ -116,7 +116,10 @@ def test_empty_commits_with_new_input_are_undecidable(quiet):
 def test_too_close_to_the_data_commit_is_not_called_idle(table):
     commit(table, 10)
     commit(table, 20, data=False)
-    assert check(table, running(table, 21), find_input=nothing)[0] == "undecidable"
+    job = running(table, 21)
+    at = table.current_snapshot().timestamp_ms + 1_000
+    soon = replace(job, latest_ms=at, now_ms=at)
+    assert check(table, soon, find_input=nothing)[0] == "undecidable"
 
 
 @pytest.mark.parametrize(("operators", "word"), [(V1, "미룰"), (V2, "버림")])
@@ -137,6 +140,7 @@ def test_numbers_behind_need_enough_successful_checkpoints(table, latest, failed
 
 
 def test_a_fixed_job_id_does_not_hide_the_stall(table):
+    commit(table, 5)
     commit(table, 500)
     later = table.current_snapshot().timestamp_ms + 60_000
     job = running(table, 30, operators=V2, started_ms=later, now_ms=later + 60_000, latest_ms=later + 60_000)
@@ -201,8 +205,112 @@ def test_checkpoint_problems(table):
     old = replace(job, latest_ms=job.now_ms - 61_000, started_ms=job.now_ms - 100_000)
     assert check(table, old)[1] == "checkpoint_not_completing"
     # 방금 다시 시작했으면 아직 모름
-    assert check(table, replace(old, restored_id=11, restored_ms=job.now_ms - 1_000))[0] == "committing"
+    assert check(table, replace(old, restored_id=11, restored_ms=job.now_ms - 1_000))[0] == "undecidable"
+    # checkpoint 사이를 길게 벌린 작업은 끝난 것이 오래돼도 정상
+    assert check(table, replace(old, min_pause_ms=60_000))[0] == "committing"
     assert check(table, replace(job, state="CANCELED"))[:2] == ("undecidable", None)
+
+
+SOURCE_ERROR = "java.lang.Exception\n\tat source\nCaused by: java.io.IOException: secret-value\n"
+HOUR = 3_600_000
+
+
+def failing_since(table, restored_ago, errors=15):
+    """마지막 성공 checkpoint가 세 시간 전이고 그 뒤 계속 죽었다가 다시 뜨는 작업."""
+    now = table.current_snapshot().timestamp_ms + 3 * HOUR
+    return running(
+        table,
+        100,
+        now_ms=now,
+        started_ms=now - 24 * HOUR,
+        latest_ms=now - 3 * HOUR,
+        interval_ms=60_000,
+        timeout_ms=600_000,
+        failed=errors,
+        restored_id=100,
+        restored_ms=now - restored_ago,
+        errors=tuple((now - n * 660_000, "x", SOURCE_ERROR) for n in range(1, errors + 1)),
+    )
+
+
+@pytest.mark.parametrize("restored_ago", [5_000, 590_000, 650_000])
+@pytest.mark.parametrize("state", ["RUNNING", "RESTARTING"])
+def test_a_job_that_keeps_restarting_is_stalled(table, restored_ago, state):
+    commit(table, 100)
+    job = replace(failing_since(table, restored_ago), state=state)
+    verdict, cause, result = check(table, job, find_input=something)
+    assert (verdict, cause) == ("stalled", "restart_loop")
+    assert "IOException" in result["reasons"][0] and "secret-value" not in json.dumps(result)
+
+
+def test_one_failure_is_not_yet_a_stall(table):
+    commit(table, 100)
+    assert check(table, failing_since(table, 5_000, errors=1))[0] == "undecidable"
+    restarted = replace(failing_since(table, 5_000), errors=())
+    assert check(table, restarted)[0] == "undecidable"
+    # 다시 시작한 지 오래됐는데도 끝난 checkpoint가 없으면 막힘
+    long_ago = replace(failing_since(table, HOUR), errors=())
+    assert check(table, long_ago)[1] == "checkpoint_not_completing"
+    job = failing_since(table, HOUR, errors=1)
+    old = replace(job, errors=((job.now_ms - HOUR, "x", SOURCE_ERROR),), latest_ms=job.now_ms - HOUR - 1)
+    assert check(table, old)[1] == "checkpoint_not_completing"
+
+
+def test_recent_failures_are_never_reported_as_committing(table):
+    commit(table, 100)
+    job = running(table, 100)
+    errors = tuple((job.now_ms - n, "x", SOURCE_ERROR) for n in (100, 200))
+    # 마지막 성공 뒤 checkpoint가 아직 나올 때가 아니면 모름, 지났으면 되풀이로 봄
+    assert check(table, replace(job, errors=errors))[0] == "undecidable"
+    late = replace(job, errors=errors, latest_ms=job.now_ms - 5_000)
+    assert check(table, late)[1] == "restart_loop"
+    again = replace(job, restored_id=100, restored_ms=job.now_ms - 500)
+    assert check(table, again)[0] == "undecidable"
+    # 다시 시작한 뒤 checkpoint가 성공했으면 지난 일
+    assert check(table, replace(again, restored_ms=job.latest_ms - 500))[0] == "committing"
+
+
+def test_an_old_commit_does_not_count_after_restarts(table):
+    commit(table, 100)
+    job = running(table, 130, restored_id=129, restored_ms=0)
+    assert check(table, job)[0] == "undecidable"
+
+
+def test_input_after_the_last_data_commit_is_looked_for(table):
+    commit(table, 100)
+    start = table.current_snapshot().timestamp_ms
+    job = running(table, 103, now_ms=start + HOUR, latest_ms=start + HOUR, interval_ms=600_000)
+    windows = []
+
+    def record(after, before):
+        windows.append((after, before))
+        return ["in-0"]
+
+    verdict, _, result = check(table, job, find_input=record)
+    assert (verdict, result["input"]) == ("undecidable", "new")
+    assert windows == [(start + 605_000, start + HOUR - 605_000)]
+    verdict, _, result = check(table, job, find_input=nothing)
+    assert (verdict, result["input"]) == ("committing", "none")
+    verdict, _, result = check(table, job)
+    assert verdict == "committing" and "확인하지 않음" in result["reasons"][0]
+    # 바로 다음 checkpoint까지는 볼 것이 없음
+    assert check(table, replace(job, latest_id=101), find_input=something)[0] == "committing"
+
+
+def test_an_idle_verdict_covers_input_up_to_the_last_checkpoint(quiet):
+    empty = quiet.current_snapshot().timestamp_ms
+    arrived = empty + 60_000
+    job = running(quiet, 29, now_ms=empty + HOUR, latest_ms=empty + HOUR)
+
+    def find(after, before):
+        return ["in-0"] if after <= arrived < before else []
+
+    assert check(quiet, job, find_input=find)[0] == "undecidable"
+
+
+def test_a_table_behind_the_job_is_not_called_behind(table):
+    commit(table, 5, OLD)
+    assert check(table, running(table, 30))[:2] == ("undecidable", None)
 
 
 def test_several_writers_need_a_choice(table):
@@ -226,6 +334,8 @@ def test_checkpoint_number_alone_sees_less(table):
     assert result["cause"] == "checkpoint_behind_table"
     assert any("RUNNING" in item for item in result["unchecked"])
     assert check_number(90)["verdict"] == "undecidable"
+    # 이어받은 번호 앞의 커밋은 지난 실행의 것
+    assert check_number(50, restored_id=45)["verdict"] == "undecidable"
 
 
 def test_command_line_without_rest(table, tmp_path):
@@ -312,6 +422,7 @@ def test_rest_reading(rest, tmp_path):
     (tmp_path / "h.json").write_text('{"Authorization": "Bearer t"}')
     job = read_job(url, headers=tmp_path / "h.json")
     assert (job.job_id, job.latest_id, job.restored_id, job.failed, job.interval_ms) == (JOB, 9, 7, 1, 2000)
+    assert job.min_pause_ms == 0
     assert job.errors == ((3000, "a", "one\ntwo"),)
     assert "IcebergFilesCommitter" in job.operators
     assert set(seen) == {"Bearer t"}
@@ -332,11 +443,15 @@ def test_bad_flink_addresses(address):
 
 
 def test_rest_failures_hide_the_address(rest, tmp_path):
-    url, _, _ = rest
+    url, answers, _ = rest
     for address, job in ((f"{url}/moved", None), (url, OLD), ("http://127.0.0.1:1", None)):
         with pytest.raises(Undecidable) as stopped:
             read_job(address, job)
         assert "127.0.0.1" not in str(stopped.value)
+    answers[f"/jobs/{JOB}"]["start-time"] = "secret-value"
+    with pytest.raises(Undecidable) as stopped:
+        read_job(url, JOB)
+    assert "secret-value" not in str(stopped.value)
     with pytest.raises(Undecidable, match="32자리"):
         read_job(url, "../x")
     (tmp_path / "h.json").write_text('{"Authorization": 1}')

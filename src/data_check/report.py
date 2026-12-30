@@ -19,6 +19,7 @@ _VERDICTS = {
 _CAUSES = {
     "checkpoint_behind_table": "작업의 checkpoint 번호가 표에 적힌 번호보다 뒤",
     "commit_failing": "커미터가 실패를 되풀이함",
+    "restart_loop": "작업이 실패와 재시작을 되풀이함",
     "checkpoint_disabled": "checkpoint를 켜지 않음",
     "checkpoint_not_completing": "checkpoint가 끝나지 않음",
 }
