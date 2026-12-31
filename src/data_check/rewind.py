@@ -60,6 +60,7 @@ def diagnose(
     savepoint_time: datetime | None = None,
     independent_writers: bool = False,
     waiting: Mapping[int, bool] | None = None,
+    unread: str | None = None,
     kafka_problems: Sequence[str] | None = None,
     carried: Collection[tuple[str, str, int]] = (),
     savepoint_jobs: Collection[str] = (),
@@ -67,7 +68,8 @@ def diagnose(
     """`verdict`: safe(그대로 되돌림), rollback_first(표부터 되돌림), unsafe(되돌리면 안 됨), undecidable.
 
     `waiting`은 savepoint가 품은 커밋 대기 manifest의 checkpoint 번호와 파일이 모두 남아 있는지. savepoint를
-    읽지 못했으면 None. `carried`는 그 manifest마다의 (job id, operator id, checkpoint 번호).
+    읽지 못했으면 None. `unread`는 savepoint의 sink 상태에 찾지 못한 manifest가 있을 수 있으면 그 까닭.
+    `carried`는 찾은 manifest마다의 (job id, operator id, checkpoint 번호).
     `savepoint_jobs`는 savepoint를 만든 작업의 job id(또는 그 앞부분)로 알려진 것.
     """
     commits = history(metadata, branch)
@@ -116,10 +118,15 @@ def diagnose(
                 "savepoint를 만들 때 커밋을 기다리던 데이터가 있었고 그 임시 파일이 이미 지워짐. 다시 시작한 "
                 "작업이 그 파일을 찾다가 시작하지 못함. 작업을 멈추며 만든 savepoint나 다른 savepoint를 씀"
             )
+        elif unread:
+            doubts.append(
+                f"savepoint 번호 {checkpoint_id}로 쓴 커밋이 없는데 savepoint의 sink 상태를 다 읽지 못해"
+                f"({unread}) 커밋을 기다리던 데이터가 있었는지 알 수 없음. 작업을 멈추며 만든 savepoint나 "
+                "다른 savepoint를 씀"
+            )
         elif not needed:
             warnings.append(
-                "savepoint 번호로 쓴 커밋이 없고 커밋을 기다리던 파일도 찾지 못해, 그때 새 데이터가 "
-                "없었다고 봄. 상태 압축을 켠 작업이면 찾지 못했을 수 있음"
+                "savepoint 번호로 쓴 커밋이 없고 커밋을 기다리던 파일도 없어, 그때 새 데이터가 없었다고 봄"
             )
     if savepoint_time is None:
         warnings.append("savepoint 시각을 받지 않아 번호만으로 앞뒤를 가림")

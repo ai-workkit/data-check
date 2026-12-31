@@ -50,7 +50,7 @@ data-check rewind \
 |---|---|
 | 그대로 되돌려도 됨 | 이 작업이 savepoint보다 뒤에 쓴 커밋이 없고, 다른 작업이 뒤에 쓴 커밋도 없거나 무관하다고 확인함 |
 | 표부터 되돌려야 함 | 뒤에 쓴 커밋이 있음. 되돌릴 스냅샷 번호와 순서를 알려 줌 |
-| 판정 불가 | 번호와 시각이 어긋나거나, savepoint 번호의 커밋을 쓴 작업이 savepoint를 만든 작업인지 확인하지 못하거나, 표에 savepoint 번호로 쓴 커밋이 없는데 savepoint 파일을 주지 않았거나, savepoint 뒤에 다른 작업이 쓴 커밋이 남음. 무관한 작업이면 `--independent-writers`를 줌 |
+| 판정 불가 | 번호와 시각이 어긋나거나, savepoint 번호의 커밋을 쓴 작업이 savepoint를 만든 작업인지 확인하지 못하거나, 표에 savepoint 번호로 쓴 커밋이 없는데 savepoint 파일을 주지 않았거나 savepoint의 sink 상태를 다 읽지 못했거나, savepoint 뒤에 다른 작업이 쓴 커밋이 남음. 무관한 작업이면 `--independent-writers`를 줌 |
 | 되돌리면 안 됨 | 되돌릴 스냅샷이 없거나, 다른 작업이 쓴 커밋이 함께 사라지거나, Kafka 데이터가 이미 지워지거나, savepoint가 품은 커밋 대기 파일이 이미 지워짐 |
 
 ### 표를 그대로 두고 되돌리면 생기는 일
@@ -66,6 +66,10 @@ Flink 2.1.3과 Iceberg 1.12.0에서 잰 결과. 100행을 쓰고 savepoint를 �
 - 작업을 멈추지 않고 만든 savepoint는 아직 커밋되지 않은 데이터를 품을 수 있음
   - `FlinkSink`: 다음 체크포인트가 그 데이터를 함께 커밋하고 임시 파일을 지움. 표까지 되돌리면 다시 시작한 작업이 그 파일을 찾지 못해 시작하지 못함. `rewind`가 `_metadata`에서 이 경우를 찾아 막음
   - `IcebergSink`: savepoint 번호의 커밋이 표에 따로 남아 되돌릴 수 있음. 220행으로 맞음
+- 커밋을 기다리던 파일은 `_metadata`에 압축하지 않고 든 상태에서만 찾음. 표에 savepoint 번호로 쓴 커밋이 없는데 sink 상태가 아래와 같으면 있었는지 알 수 없어 판정 불가. 작업을 멈추며 만든 savepoint나 다른 savepoint를 씀
+  - 압축돼 있음: `execution.checkpointing.snapshot-compression`을 켠 작업
+  - `_metadata` 밖의 파일에 있음: 상태가 `execution.checkpointing.data-inline-threshold`(기본 20KB)보다 큼
+  - 아는 꼴이 아니거나 savepoint에 Iceberg sink의 상태가 없음. `--savepoint`를 잘못 적었을 때도 여기에 들어감
 - [apache/iceberg#10892](https://github.com/apache/iceberg/issues/10892)는 이 경우를 데이터 유실로 적음. 위 조건에서는 유실 없이 중복만 나왔음
 - 측정은 CI가 PR마다 다시 돌림([`e2e/run.py`](e2e/run.py))
 - 되돌린 뒤 표가 멈춰 보이면 [커밋이 멈춘 상태 진단](#커밋이-멈춘-상태-진단)
@@ -217,6 +221,7 @@ SELECT ride_id, zone, fare, event_time FROM (
 
 - 확인함: Kafka 4.3, Flink 2.1, Iceberg REST 카탈로그, S3 호환 저장소, equality delete가 있는 표, 로컬 Postgres
 - 확인하지 못함: AWS Glue 카탈로그와 실제 S3, Google Cloud Storage와 Azure(읽지 않음), 수억 행 규모의 표, DB 전환을 실제로 일으킨 상황, 다른 Flink·Iceberg 판, 압축(compact) 토픽에서 중간에 지워진 레코드
+- 압축했거나 밖의 파일에 있는 상태의 판정은 Flink 2.1 소스의 형식대로 만든 바이트로 단위 시험만 함. 실제 Flink로 만드는 순서는 [`e2e/run.py`](e2e/run.py)의 `unread`에 있고 아직 돌리지 않음
 - `stall`의 판정은 E2E가 Flink 2.1.3과 Iceberg 1.12.0에서 재현함. `--checkpoint-id`만 쓰는 방식은 단위 시험만 함
 - `stall`에서 확인하지 못함: 인증이 있는 Flink REST, HA와 application 모드의 실제 배포, checkpoint 간격이 긴 작업, 병렬도가 높은 작업, 다른 Flink·Iceberg 판
 - 두 표를 임시 파일에 통째로 옮겨 담아 비교함. 큰 표는 `--where`로 구간을 나누고 `--memory-limit`을 줌

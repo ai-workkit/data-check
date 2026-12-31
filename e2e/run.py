@@ -4,6 +4,9 @@
 `naive` 표는 그대로 다시 시작하고, `rollback` 표는 진단이 알려 준 스냅샷으로 되돌린 뒤 다시 시작함.
 `waiting` 표는 커밋을 기다리는 데이터를 품은 savepoint를 씀. `FlinkSink`는 되돌리면 작업이 시작되지 못함.
 
+`unread`는 상태를 압축하거나 `_metadata` 밖의 파일에 둔 savepoint에서 커밋 대기 파일을 찾지 못한 것을
+「없음」으로 보지 않는지 봄.
+
 마지막의 `stall`은 커밋이 없는 작업을 만들어 `data-check stall`의 판정이 갈리는지 봄. 입력이 없어 조용한
 작업, 번호가 뒤처져 막힌 작업, 커밋이 실패하는 작업, checkpoint가 없거나 끝나지 않는 작업.
 """
@@ -319,7 +322,54 @@ def main():
     replay()
     # stall은 slot을 거의 다 쓰고 클러스터를 다시 띄우므로 먼저 끝나야 함
     redelivered.result()
+    unread(admin)
     stall(admin)
+
+
+UNREAD_TOPIC = "unread_in"
+
+
+def unread(admin):
+    """커밋 대기 파일을 찾을 수 없는 savepoint는 「표부터 되돌려야 함」이 아니라 판정 불가여야 함."""
+    admin.create_topics([NewTopic(UNREAD_TOPIC, 1, 1)])[UNREAD_TOPIC].result(30)
+    produce(1, 100, UNREAD_TOPIC)
+    ways = {
+        "compressed": ("SET 'execution.checkpointing.snapshot-compression'='true';\n", "압축돼 있음"),
+        "outside": ("SET 'execution.checkpointing.data-inline-threshold'='0 b';\n", "밖의 파일에 있음"),
+    }
+    tables = {f"{way}_{version}": way for way in ways for version in ("v1", "v2")}
+
+    def begin(table):
+        create = f"CREATE TABLE lake.shop.{table} (id BIGINT, customer BIGINT, amount DECIMAL(12, 2));\n"
+        text = settings(table[-2:]) + ways[tables[table]][0]
+        return sql(table, create + INSERT.format(table=table), text, topic=UNREAD_TOPIC)
+
+    pool = ThreadPoolExecutor(len(tables))
+    jobs = dict(zip(tables, pool.map(begin, tables), strict=True))
+    points = {}
+    for last in range(100, 201, 10):
+        for table in tables:
+            wait(f"{table} {last}행", lambda t=table, n=last: sum(ids(t).values()) == n)
+        # 빈 커밋이 마침 savepoint 번호로 남으면 상태를 볼 까닭이 없어 다시 만듦
+        points = {
+            table: point
+            for table, point in points.items()
+            if read_checkpoint_id(local(point[0])) not in numbers(table)
+        }
+        if points.keys() == tables.keys():
+            break
+        points |= {table: savepoint(jobs[table]) for table in tables.keys() - points.keys()}
+        produce(last + 1, last + 10, UNREAD_TOPIC)
+    expect(points.keys() == tables.keys(), "savepoint 번호로 쓴 커밋이 없는 savepoint를 만들지 못함")
+    list(pool.map(cancel, jobs.values()))
+    for table, (path, taken) in points.items():
+        code, result = check(
+            "rewind", "--table", f"lake.shop.{table}", "--savepoint", local(path),
+            "--savepoint-time", taken, "--skip-kafka",
+        )  # fmt: skip
+        expect((code, result["verdict"], result["plan"]) == (2, "undecidable", []), result)
+        expect(any(ways[tables[table]][1] in doubt for doubt in result["doubts"]), result)
+    print("읽을 수 없는 상태: 압축과 밖의 파일 모두 판정 불가")
 
 
 FIXED_JOB = "c0ffee" + "0" * 26

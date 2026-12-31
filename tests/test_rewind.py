@@ -383,3 +383,122 @@ def test_a_manifest_of_an_earlier_number_does_not_name_the_job(table, tmp_path):
     (tmp_path / "_metadata").write_bytes(metadata(checkpoint=10) + state)
     base = ["rewind", "--table", "lake.shop.orders", "--skip-kafka", "--job-id", JOB, "--savepoint"]
     assert main([*base, str(tmp_path)]) == 1
+
+
+# 아래의 상태는 Flink release-2.1의 MetadataV2V3SerializerBase와 OperatorBackendSerializationProxy가
+# 적는 차례로 만듦
+SINKS = {"FlinkSink": "iceberg-files-committer-state", "IcebergSink": "streaming_committer_raw_states"}
+
+
+def utf(text):
+    return struct.pack(">H", len(text.encode())) + text.encode()
+
+
+def inline(name, body, compressed=False, version=6):
+    """`_metadata` 안에 든 상태. 앞에 형식 판, 압축 여부, 상태 이름이 있음."""
+    data = struct.pack(">i?hB", version, compressed, 1, 0) + utf(name) + body
+    return b"\x01" + utf("a-handle") + struct.pack(">i", len(data)) + data
+
+
+def handle(name, stream, offsets=(80,), kind=4):
+    """operator 상태의 자리. 상태 이름과 항목의 위치는 압축하지 않음."""
+    out = struct.pack(">Bi", kind, 2)
+    for state, places in (("other-state", (60, 70)), (name, offsets)):
+        out += utf(state) + struct.pack(">Bi", 0, len(places))
+        out += b"".join(struct.pack(">q", place) for place in places)
+    if kind == 17:
+        out += utf("file:/state/task") + utf("file:/state/shared") + b"\x00"
+    return out + stream
+
+
+def rewinding(table, tmp_path, state):
+    """3번과 9번 커밋 사이의 5번 savepoint. 5번으로 쓴 커밋이 없어 savepoint의 상태로만 가릴 수 있음."""
+    flink(table, 3)
+    now = moment()
+    flink(table, 9)
+    (tmp_path / "_metadata").write_bytes(metadata(checkpoint=5) + state)
+    command = ["rewind", "--table", "lake.shop.orders", "--job-id", JOB, "--skip-kafka", "--savepoint"]
+    command += [str(tmp_path), "--savepoint-time", now.isoformat(), "--json", str(tmp_path / "r.json")]
+    code = main(command)
+    return code, json.loads((tmp_path / "r.json").read_text())
+
+
+@pytest.mark.parametrize("name", SINKS.values(), ids=SINKS)
+@pytest.mark.parametrize(
+    ("stream", "why"),
+    [
+        (lambda name: inline(name, b"\xff\x06\x00\x00sNaPpY", compressed=True), "압축"),
+        (lambda name: inline(name, b"", version=7), "모르는 형식"),
+        (lambda name: b"\x06" + utf("0a1b-2c3d") + struct.pack(">q", 30000), "밖의 파일"),
+        (lambda name: b"\x02" + struct.pack(">q", 30000) + utf("file:/state/chk-5/0a1b"), "밖의 파일"),
+        (
+            lambda name: b"\x0f" + struct.pack(">qqi", 0, 9, 0) + utf("file:/state/task/0a1b") + utf("id"),
+            "밖의 파일",
+        ),
+    ],
+    ids=["compressed", "newer", "relative", "absolute", "merged"],
+)
+def test_sink_state_that_cannot_be_read_is_not_taken_as_nothing_waiting(table, tmp_path, name, stream, why):
+    kind = 17 if stream(name)[0] == 15 else 4
+    code, result = rewinding(table, tmp_path, handle(name, stream(name), kind=kind))
+    assert (code, result["verdict"], result["plan"]) == (2, "undecidable", [])
+    assert len(result["doubts"]) == 1 and why in result["doubts"][0]
+
+
+def test_one_unreadable_subtask_is_enough_to_doubt(table, tmp_path):
+    name = SINKS["FlinkSink"]
+    waiting = f"{table.metadata.location}/metadata/{JOB}-sink-a-00000-0-5-00001.avro"
+    with table.io.new_output(waiting).create() as stream:
+        stream.write(b"x")
+    readable = handle(name, inline(name, b"p" + waiting.encode() + b"\x00"))
+    hidden = handle(name, b"\x06" + utf("0a1b-2c3d") + struct.pack(">q", 30000))
+    code, result = rewinding(table, tmp_path, readable + hidden)
+    assert (code, result["verdict"]) == (2, "undecidable")
+
+
+@pytest.mark.parametrize("name", SINKS.values(), ids=SINKS)
+def test_readable_sink_state_with_nothing_waiting_still_says_so(table, tmp_path, name):
+    # 다른 operator의 상태가 밖의 파일에 있거나 압축된 것은 상관없음
+    source = handle("SourceReaderState", b"\x06" + utf("9f8e-7d6c") + struct.pack(">q", 30000))
+    source += handle("SourceReaderState", inline("SourceReaderState", b"", compressed=True))
+    # 항목이 없는 상태는 어디에 있어도 기다리는 것이 없음
+    empty = handle(name, b"\x06" + utf("0a1b-2c3d") + struct.pack(">q", 30000), offsets=())
+    code, result = rewinding(table, tmp_path, source + empty + handle(name, inline(name, b"\x00")))
+    assert (code, result["verdict"], result["doubts"]) == (1, "rollback_first", [])
+    assert len(result["warnings"]) == 1
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        b"",
+        handle("SourceReaderState", inline("SourceReaderState", b"")),
+        # 이름은 있으나 아는 꼴이 아님
+        b"\x2a" + utf(SINKS["FlinkSink"]) + b"\x00",
+        handle(SINKS["FlinkSink"], b"\x2a"),
+        handle(SINKS["FlinkSink"], inline(SINKS["FlinkSink"], b"abc"))[:-1],
+    ],
+    ids=["none", "another", "unknown", "unknown-stream", "cut"],
+)
+def test_a_savepoint_whose_sink_state_is_not_found_is_undecidable(table, tmp_path, state):
+    code, result = rewinding(table, tmp_path, state)
+    assert (code, result["verdict"]) == (2, "undecidable")
+    assert "sink 상태" in result["doubts"][0]
+
+
+def test_paths_broken_by_compression_are_not_taken_as_deleted_files(table, tmp_path):
+    """압축은 앞에 나온 글을 가리키는 바이트로 바꿔, 경로처럼 보여도 실제 경로가 아닐 수 있음."""
+    name = SINKS["FlinkSink"]
+    broken = f"{table.metadata.location}/metadata/~{JOB}-sink-a-00000-0-5-00001.avro\x00".encode()
+    code, result = rewinding(table, tmp_path, handle(name, inline(name, broken, compressed=True)))
+    assert (code, result["verdict"], result["blockers"]) == (2, "undecidable", [])
+
+
+def test_unreadable_state_does_not_matter_when_the_savepoint_number_was_committed(table, tmp_path):
+    flink(table, 5)
+    flink(table, 9)
+    name = SINKS["IcebergSink"]
+    state = handle(name, inline(name, b"", compressed=True))
+    (tmp_path / "_metadata").write_bytes(metadata(checkpoint=5) + state)
+    base = ["rewind", "--table", "lake.shop.orders", "--job-id", JOB, "--skip-kafka", "--savepoint"]
+    assert main([*base, str(tmp_path)]) == 1

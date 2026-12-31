@@ -25,6 +25,7 @@ from data_check.flink import (
     read_job,
     read_waiting_manifests,
     savepoint_job_id,
+    unread_sink_state,
 )
 from data_check.kafka import check_offsets, input_after, input_between, read_offsets
 from data_check.report import to_markdown
@@ -187,6 +188,7 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
         return _stall(arguments)
     opened = load_iceberg(arguments.table)
     waiting: dict[int, bool] | None = None
+    unread: str | None = None
     carried: set[tuple[str, str, int]] = set()
     jobs = [arguments.job_id] if arguments.job_id else []
     if arguments.savepoint:
@@ -198,7 +200,9 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
             if place := opened.metadata.properties.get(name):
                 places.append(place)
         waiting = {}
-        for manifest, number in read_waiting_manifests(arguments.savepoint, places).items():
+        found = read_waiting_manifests(arguments.savepoint, places)
+        unread = unread_sink_state(arguments.savepoint, found)
+        for manifest, number in found.items():
             there = opened.io.new_input(manifest).exists()
             waiting[number] = waiting.get(number, True) and there
             carried.add((*manifest_writer(manifest), number))
@@ -218,6 +222,7 @@ def _run(arguments: argparse.Namespace) -> dict[str, Any]:
         savepoint_time=arguments.savepoint_time,
         independent_writers=arguments.independent_writers,
         waiting=waiting,
+        unread=unread,
         carried=carried,
         savepoint_jobs=jobs,
         kafka_problems=problems,
