@@ -7,7 +7,7 @@ import re
 import struct
 import urllib.error
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 from email.message import Message
 from pathlib import Path
@@ -23,6 +23,10 @@ _HEADER = struct.Struct(">Iiq")
 _DISABLED_INTERVAL = 2**63 - 1
 # 1판은 1.2 이전이라 번호 뒤의 꼴이 다르고, 7판부터는 아직 확인하지 않음
 _VERSIONS = range(2, 7)
+# FlinkSink와 IcebergSink(Flink의 CommitterOperator)가 커밋을 기다리는 manifest를 두는 operator 상태의 이름
+_SINK_STATES = (b"iceberg-files-committer-state", b"streaming_committer_raw_states")
+# operator 상태의 앞에 적는 형식 판. 6판부터 압축 여부가 있고, 7판부터는 아직 확인하지 않음
+_COMPRESSION_SINCE = 6
 
 
 def _metadata_file(path: str) -> Path:
@@ -30,21 +34,145 @@ def _metadata_file(path: str) -> Path:
     return file / "_metadata" if file.is_dir() else file
 
 
+def _read_metadata(path: str) -> bytes:
+    file = _metadata_file(path)
+    try:
+        return file.read_bytes()
+    except OSError as error:
+        raise Undecidable(f"savepoint를 읽지 못함: {file} ({error.strerror})") from error
+
+
+class _Cursor:
+    """Java의 DataOutputStream이 쓴 값을 차례로 읽음. 끝을 넘으면 ValueError."""
+
+    def __init__(self, content: bytes, at: int) -> None:
+        self.content, self.at = content, at
+
+    def take(self, size: int) -> bytes:
+        if size < 0 or self.at + size > len(self.content):
+            raise ValueError("끝을 넘음")
+        self.at += size
+        return self.content[self.at - size : self.at]
+
+    def number(self, size: int) -> int:
+        return int.from_bytes(self.take(size), signed=True)
+
+    def utf(self) -> bytes:
+        return self.take(int.from_bytes(self.take(2)))
+
+
+@dataclass(frozen=True)
+class _SinkState:
+    """`_metadata`에서 sink의 상태 하나가 차지하는 자리와, 읽을 수 없으면 그 까닭."""
+
+    start: int
+    end: int
+    unread: str | None
+
+
+def _sink_state(content: bytes, start: int) -> _SinkState | None:
+    """`start`에서 시작하는 operator 상태. sink의 것이 아니면 None, 아는 꼴이 아니면 ValueError.
+
+    상태 이름과 항목의 위치는 상태를 압축하거나 파일로 빼도 `_metadata`에 그대로 적힘.
+    Flink의 MetadataV2V3SerializerBase.serializeOperatorStateHandle과 serializeStreamStateHandle의 꼴.
+    """
+    cursor = _Cursor(content, start)
+    merged = cursor.number(1) == 17
+    waiting: int | None = None
+    for _ in range(cursor.number(4)):
+        name = cursor.utf()
+        if cursor.number(1) not in (0, 1, 2):
+            raise ValueError("모르는 나눔 방식")
+        items = cursor.number(4)
+        cursor.take(8 * items)
+        if name in _SINK_STATES:
+            waiting = (waiting or 0) + items
+    if waiting is None:
+        return None
+    if merged:
+        cursor.utf()
+        cursor.utf()
+        cursor.take(1)
+    unread = _unread_stream(cursor)
+    return _SinkState(start, cursor.at, unread if waiting else None)
+
+
+def _unread_stream(cursor: _Cursor) -> str | None:
+    """상태의 바이트가 든 곳을 지나가며, 경로를 글자로 찾을 수 없으면 그 까닭을 냄."""
+    outside = "_metadata 밖의 파일에 있음"
+    kind = cursor.number(1)
+    if kind == 1:
+        cursor.utf()
+        data = cursor.take(cursor.number(4))
+        version = int.from_bytes(data[:4])
+        if len(data) < 5 or not 1 <= version <= _COMPRESSION_SINCE:
+            return "모르는 형식임"
+        return "압축돼 있음" if version == _COMPRESSION_SINCE and data[4] else None
+    if kind == 2:
+        cursor.take(8)
+        cursor.utf()
+        return outside
+    if kind == 6:
+        cursor.utf()
+        cursor.take(8)
+        return outside
+    if kind == 15:
+        cursor.take(8 + 8 + 4)
+        cursor.utf()
+        cursor.utf()
+        return outside
+    if kind in (0, 16):
+        return None
+    raise ValueError("모르는 상태 저장 방식")
+
+
+def _sink_states(content: bytes) -> Iterator[_SinkState]:
+    end = 0
+    # 종류(4나 17)와 상태 수(int). 상태 수는 65,535개까지만 봄
+    for match in re.finditer(rb"(?=[\x04\x11]\x00\x00)", content):
+        if match.start() < end:
+            continue
+        try:
+            state = _sink_state(content, match.start())
+        except ValueError:
+            continue
+        if state:
+            end = state.end
+            yield state
+
+
+def unread_sink_state(path: str, found: Collection[str]) -> str | None:
+    """savepoint의 sink 상태에 `read_waiting_manifests`가 찾지 못했을 manifest가 있을 수 있으면 그 까닭.
+
+    `found`는 찾은 manifest. 하나라도 있으면 상태의 자리를 몰라도 상태를 읽은 것으로 봄.
+    """
+    content = _read_metadata(path)
+    states = list(_sink_states(content))
+    reasons = {state.unread for state in states if state.unread}
+    names = [match.start() for name in _SINK_STATES for match in re.finditer(name, content)]
+    if any(not any(state.start <= at < state.end for state in states) for at in names):
+        reasons.add("모르는 꼴로 적혀 있음")
+    if not names and not found:
+        reasons.add("savepoint에서 찾지 못함")
+    return ", ".join(sorted(reasons)) or None
+
+
 def read_waiting_manifests(path: str, folders: Iterable[str]) -> dict[str, int]:
     """savepoint가 품은, 아직 표에 커밋되지 않은 manifest의 경로와 checkpoint 번호.
 
     Iceberg의 두 sink는 manifest 경로를 상태에 글자 그대로 적고 파일 이름에 번호를 넣음
     (jobId-operatorId-subtask-attempt-checkpointId-count.avro). 상태가 작으면 `_metadata` 안에 있음.
+    압축했거나 밖의 파일에 있는 상태의 것은 들어 있지 않음. 그런 상태가 있는지는 unread_sink_state로 봄.
     """
-    file = _metadata_file(path)
-    try:
-        content = file.read_bytes()
-    except OSError as error:
-        raise Undecidable(f"savepoint를 읽지 못함: {file} ({error.strerror})") from error
+    content = _read_metadata(path)
+    # 압축된 바이트에서는 경로처럼 보여도 가운데가 다른 글자로 바뀌어 있을 수 있음
+    hidden = [state for state in _sink_states(content) if state.unread]
     found = {}
     for folder in folders:
         pattern = re.escape(folder.rstrip("/").encode()) + rb"/[^\x00-\x1f]*?-\d{5}-\d+-(\d+)-\d{5}\.avro"
         for match in re.finditer(pattern, content):
+            if any(state.start <= match.start() < state.end for state in hidden):
+                continue
             found[match[0].decode(errors="replace")] = int(match[1])
     return found
 
