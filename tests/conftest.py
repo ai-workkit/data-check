@@ -24,9 +24,10 @@ def lake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Catalog:
 
 
 def _postgres_bin() -> Path | None:
-    found = shutil.which("initdb")
+    # libpq만 설치한 곳에는 initdb가 있어도 서버가 없음
+    found = shutil.which("postgres")
     if found:
-        return Path(found).parent
+        return Path(found).resolve().parent
     installed = sorted(Path("/usr/lib/postgresql").glob("*/bin"))
     return installed[-1] if installed else None
 
