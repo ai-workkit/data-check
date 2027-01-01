@@ -46,7 +46,7 @@ legend line rule "읽기"
 |---|---|---|
 | 언어 | Python 3.12 이상, `argparse` | `src/data_check/` |
 | Iceberg 메타데이터 | pyiceberg | `sources.py`, `rewind.py`, `stall.py` |
-| 테이블 데이터와 비교 | DuckDB와 `iceberg`, `postgres`, `httpfs` 확장 | `sources.py`, `compare.py` |
+| 테이블 데이터와 비교 | DuckDB와 `iceberg`, `postgres`, `httpfs`, `aws` 확장 | `sources.py`, `compare.py` |
 | Kafka 위치 | confluent-kafka(선택 설치) | `kafka.py` |
 | Flink 상태 | Flink REST API, savepoint의 `_metadata`를 직접 읽음 | `flink.py` |
 | 패키지 | uv, hatchling | `pyproject.toml`, `uv.lock` |
@@ -69,7 +69,7 @@ Python 3.12 이상과 [uv](https://docs.astral.sh/uv/)가 필요함
 uv tool install "ai-workkit-data-check[kafka] @ git+https://github.com/ai-workkit/data-check"
 ```
 
-- 처음 읽을 때 DuckDB가 `iceberg`, `postgres`, `httpfs` 확장을 내려받음. 인터넷이 막힌 곳에서는 미리 설치해 둬야 함
+- 처음 읽을 때 DuckDB가 `iceberg`, `postgres`, `httpfs` 확장을 내려받음. S3를 읽는데 pyiceberg 설정에 `s3.access-key-id`가 없으면 `aws` 확장도 받음. 인터넷이 막힌 곳에서는 미리 설치해 둬야 함
 - Iceberg 카탈로그는 [pyiceberg 설정](https://py.iceberg.apache.org/configuration/)(`~/.pyiceberg.yaml`이나 `PYICEBERG_CATALOG__...` 환경 변수)에서 읽음
 
 ## 되감기 진단
@@ -146,7 +146,7 @@ data-check stall \
 | 작업의 checkpoint 번호가 표에 적힌 번호보다 뒤 | checkpoint가 12개(빈 커밋 간격 10과 여유 2) 넘게 끝났는데 커밋이 없고 표의 번호가 앞섬 | sink마다 다름. 아래 표 |
 | 커미터가 실패를 되풀이함 | 마지막 커밋 뒤 예외 기록의 stack trace에 Iceberg 커미터가 두 번 이상(작업이 다시 시작하는 중이면 한 번) | 카탈로그, 저장소, 표 설정 확인 |
 | checkpoint를 켜지 않음 | REST의 checkpoint 간격이 꺼짐 값(`Long.MAX_VALUE`)이거나 설정이 없음 | 간격을 주고 다시 시작 |
-| 작업이 실패와 재시작을 되풀이함 | 마지막 성공 checkpoint 뒤 예외 기록이 두 번 이상이고, 마지막 성공이 간격의 2배보다 오래됨 | 예외 기록의 까닭을 고침 |
+| 작업이 실패와 재시작을 되풀이함 | 마지막 성공 checkpoint 뒤 예외 기록이 두 번 이상이고, 마지막 성공이 간격과 최소 pause 중 긴 것의 2배보다 오래됨 | 예외 기록의 까닭을 고침 |
 | checkpoint가 끝나지 않음 | 「간격의 3배」와 「간격과 최소 pause 중 긴 것 + timeout」 중 긴 시간 동안 끝난 checkpoint가 없음(pause를 읽지 못하면 간격의 3배와 timeout 중 긴 시간) | checkpoint 실패 까닭 확인 |
 
 번호가 뒤처졌을 때(Flink 2.1.3과 Iceberg 1.12.0에서 잰 결과)
@@ -266,7 +266,7 @@ SELECT ride_id, zone, fare, event_time FROM (
 
 - 확인함: Kafka 4.3, Flink 2.1, Iceberg REST 카탈로그, S3 호환 저장소, equality delete가 있는 표, 로컬 Postgres
 - 확인하지 못함: AWS Glue 카탈로그와 실제 S3, Google Cloud Storage와 Azure(읽지 않음), 수억 행 규모의 표, DB 전환을 실제로 일으킨 상황, 다른 Flink·Iceberg 판, 압축(compact) 토픽에서 중간에 지워진 레코드
-- 압축했거나 밖의 파일에 있는 상태의 판정은 Flink 2.1 소스의 형식대로 만든 바이트로 단위 시험만 함. 실제 Flink로 만드는 순서는 [`e2e/run.py`](e2e/run.py)의 `unread`에 있고 아직 돌리지 않음
+- 압축했거나 밖의 파일에 있는 상태의 판정은 단위 시험과 E2E가 확인함. E2E는 [`e2e/run.py`](e2e/run.py)의 `unread`가 Flink 2.1.3의 두 sink로 savepoint를 만들어 돌림
 - `stall`의 판정은 E2E가 Flink 2.1.3과 Iceberg 1.12.0에서 재현함. `--checkpoint-id`만 쓰는 방식은 단위 시험만 함
 - `stall`에서 확인하지 못함: 인증이 있는 Flink REST, HA와 application 모드의 실제 배포, checkpoint 간격이 긴 작업, 병렬도가 높은 작업, 다른 Flink·Iceberg 판
 - 두 표를 임시 파일에 통째로 옮겨 담아 비교함. 큰 표는 `--where`로 구간을 나누고 `--memory-limit`을 줌
