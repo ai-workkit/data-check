@@ -7,6 +7,51 @@ Flink 작업을 옛 savepoint로 되감기 전에 Iceberg 표에 중복이 생�
 - 파이프라인 코드를 바꾸기 전후의 표를 행 단위로 비교함(`compare`)
 - 읽기만 함. 표, Kafka, Flink를 바꾸지 않음
 
+## 구조와 기술
+
+<!-- archdeck:figure -->
+<a href="README-diagrams/data-check-tech.svg#gh-light-mode-only"><img alt="data-check의 구조와 기술" src="README-diagrams/data-check-tech.svg"></a><a href="README-diagrams/data-check-tech.dark.svg#gh-dark-mode-only" style="display:none"><img alt="data-check의 구조와 기술" src="README-diagrams/data-check-tech.dark.svg"></a>
+
+<details><summary>dg</summary>
+
+```dg
+fig data-check-tech "data-check의 구조와 기술" box=row
+cols left tool right
+rows a b c d
+node sp      "savepoint"          "_metadata 파일"             icon=file     col=left  row=a
+node kafka   "Kafka 토픽"         "confluent-kafka"            icon=topic    col=left  row=b
+node flink   "Flink 작업"         "Flink REST API"             icon=pipeline col=left  row=c
+node files   "테이블 데이터"      "Iceberg, Postgres, Parquet" icon=storage  col=left  row=d
+node rewind  "되감기 진단"        "Python"                     icon=quality  col=tool  row=a
+node stall   "멈춤 진단"          "Python"                     icon=alarm    col=tool  row=c
+node compare "테이블 비교"        "DuckDB"                     icon=server   col=tool  row=d
+node meta    "Iceberg 메타데이터" "pyiceberg"                  icon=contract col=right row=b
+sp -> rewind "파일" k=rule
+kafka -> rewind "Kafka" k=rule
+kafka -> stall "Kafka" k=rule
+flink -> stall "HTTP" k=rule
+files -> compare "SQL" k=rule
+meta -> rewind "카탈로그" k=rule
+meta -> stall k=rule
+meta -> compare k=rule
+legend line rule "읽기"
+```
+
+</details>
+<!-- /archdeck:figure -->
+
+- 결과는 종료 코드와 Markdown으로 나오고, `--json`을 주면 JSON 파일로도 남음
+
+| 무엇 | 기술 | 쓰는 곳 |
+|---|---|---|
+| 언어 | Python 3.12 이상, `argparse` | `src/data_check/` |
+| Iceberg 메타데이터 | pyiceberg | `sources.py`, `rewind.py`, `stall.py` |
+| 테이블 데이터와 비교 | DuckDB와 `iceberg`, `postgres`, `httpfs` 확장 | `sources.py`, `compare.py` |
+| Kafka 위치 | confluent-kafka(선택 설치) | `kafka.py` |
+| Flink 상태 | Flink REST API, savepoint의 `_metadata`를 직접 읽음 | `flink.py` |
+| 패키지 | uv, hatchling | `pyproject.toml`, `uv.lock` |
+| 검사 | ruff, mypy, pytest. E2E는 Docker Compose로 띄운 Kafka, Flink, Iceberg REST 카탈로그 | `tests/`, `e2e/` |
+
 ## 쓰는 때
 
 | 상황 | 명령 |
