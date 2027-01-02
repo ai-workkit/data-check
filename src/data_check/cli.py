@@ -285,6 +285,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = _failed(
             f"값을 읽거나 형을 바꾸지 못함({type(error).__name__}). 행의 값이 섞일 수 있어 자세한 글은 가림"
         )
+    except duckdb.OutOfMemoryException as error:
+        # DuckDB가 덧붙이는 방법(SET ...)은 이 명령에서 쓸 수 없어 첫 줄만 보임
+        result = _failed(
+            f"메모리나 임시 디스크가 모자라 끝내지 못함({str(error).splitlines()[0]}). "
+            "--memory-limit을 늘리거나 --where로 구간을 나눔. 임시 파일은 TMPDIR에 둠"
+        )
     except Exception as error:
         # 도구가 멈춘 것을 「문제를 찾음」(1)과 섞지 않음
         result = _failed(f"{type(error).__name__}: {_redact(str(error))}")
