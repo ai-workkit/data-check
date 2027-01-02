@@ -276,3 +276,45 @@ def test_row_values_stay_out_of_errors_and_file_failures_are_not_differences(tmp
     assert "zebra" not in capsys.readouterr().out
     assert main([*base, "--json", str(tmp_path / "none" / "r.json")]) == 2
     assert "통과" in capsys.readouterr().out
+
+
+@pytest.fixture
+def large(tmp_path: Path) -> list[str]:
+    """100MB 안에서 비교하지 못해 디스크를 써야 하는 두 표. 한 행이 없고 한 행의 값이 다름."""
+    for name, where, more in (("l", "true", 0), ("r", "i <> 7", 1)):
+        duckdb.sql(
+            f"COPY (SELECT i AS id, md5(i::VARCHAR) AS v, CASE i WHEN 11 THEN {more} ELSE 0 END AS n "
+            f"FROM range(1000000) t(i) WHERE {where}) TO '{tmp_path}/{name}.parquet' (FORMAT parquet)"
+        )
+    return ["compare", "--left", f"parquet:{tmp_path}/l.parquet", "--right", f"parquet:{tmp_path}/r.parquet"]
+
+
+def _connect_with(monkeypatch: pytest.MonkeyPatch, *settings: str) -> None:
+    connect = duckdb.connect
+
+    def connected(path: str) -> duckdb.DuckDBPyConnection:
+        connection = connect(path)
+        # 모자라는 메모리는 스레드 수에 따라 달라짐
+        for setting in ("SET threads = 2", *settings):
+            connection.execute(setting)
+        return connection
+
+    monkeypatch.setattr("data_check.compare.duckdb.connect", connected)
+
+
+def test_memory_limit_moves_to_disk_and_finishes(large, tmp_path, monkeypatch):
+    output = tmp_path / "out.json"
+    command = [*large, "--key", "id", "--memory-limit", "100MB", "--json", str(output)]
+    _connect_with(monkeypatch)
+    assert main(command) == 1
+    result = json.loads(output.read_text())
+    assert (result["left"]["rows"], result["right"]["rows"]) == (1_000_000, 999_999)
+    assert result["samples"] == {"missing": [{"id": 7}], "changed": [{"id": 11}]}
+
+
+def test_running_out_of_memory_and_disk_is_undecidable(large, monkeypatch, capsys):
+    _connect_with(monkeypatch, "SET max_temp_directory_size = '0KB'")
+    assert main([*large, "--key", "id", "--memory-limit", "100MB"]) == 2
+    shown = capsys.readouterr().out
+    assert "--memory-limit을 늘리거나 --where로" in shown
+    assert "SET " not in shown

@@ -269,4 +269,21 @@ SELECT ride_id, zone, fare, event_time FROM (
 - 압축했거나 밖의 파일에 있는 상태의 판정은 단위 시험과 E2E가 확인함. E2E는 [`e2e/run.py`](e2e/run.py)의 `unread`가 Flink 2.1.3의 두 sink로 savepoint를 만들어 돌림
 - `stall`의 판정은 E2E가 Flink 2.1.3과 Iceberg 1.12.0에서 재현함. `--checkpoint-id`만 쓰는 방식은 단위 시험만 함
 - `stall`에서 확인하지 못함: 인증이 있는 Flink REST, HA와 application 모드의 실제 배포, checkpoint 간격이 긴 작업, 병렬도가 높은 작업, 다른 Flink·Iceberg 판
-- 두 표를 임시 파일에 통째로 옮겨 담아 비교함. 큰 표는 `--where`로 구간을 나누고 `--memory-limit`을 줌
+- 두 표를 임시 파일에 통째로 옮겨 담아 비교함. 큰 표는 `--where`로 구간을 나누고 `--memory-limit`을 줌. 쓰는 양은 아래 표
+
+### `compare`가 쓰는 자원
+
+1천만 행(다섯 열, 두 Parquet 파일을 합쳐 934MiB)에서 잰 값. 2027-01-03, Apple M3 Pro 노트북(메모리 18GB, 다른 작업이 돌고 있었음), DuckDB 2.0.1, 세 번씩
+
+| `--memory-limit` | 시간 | 최대 메모리 | 최대 임시 디스크 |
+|---|---|---|---|
+| 2GB | 4.6~5.0초 | 2.1~2.2GiB | 590~605MiB |
+| 1GB | 4.2~4.7초 | 1.4~1.5GiB | 1.4GiB |
+| 512MB | 6.9~8.0초 | 1.0GiB | 2.2~2.3GiB |
+
+- 상한을 넘으면 디스크로 넘어가 끝나고, 찾은 차이는 세 상한에서 같음
+- 상한은 DuckDB의 버퍼에만 걸림. 프로세스는 그보다 0.3~0.6GiB를 더 씀. 컨테이너의 메모리는 그만큼 넉넉히 잡음
+- 임시 파일은 `TMPDIR`에 둠. 상한을 낮출수록 디스크를 더 쓰며 입력 파일의 두 배를 넘을 수 있음
+- 상한이 너무 낮거나 디스크가 모자라면 통과나 실패로 답하지 않고 종료 코드 2로 끝남
+- 1억 행과 실제 S3, Glue에서는 재지 않음. 열이 많거나 같은 키가 여러 행인 표는 더 쓸 수 있음
+- 다시 재기: `uv run python e2e/measure.py --memory-limit 2GB --memory-limit 1GB --memory-limit 512MB`. Docker는 필요 없고 디스크 3.5GB를 씀
